@@ -42,7 +42,7 @@ Buzz desktop app ──(HTTPS, bearer token)──▶ agent_host.py ──▶ wr
 
 - **A Linux server that stays on**, with **systemd user services** (`loginctl enable-linger <user>` keeps them running after you log out). The service starts each agent as a unit.
 - **A Buzz relay** you can sign in to, and the **`buzz-acp`** program on that server. `buzz-acp` connects an agent to the relay; it is built from `crates/buzz-acp` in the [Buzz repository](https://github.com/block/buzz) (or taken from a release, if the project publishes one).
-- **Python 3.9 or newer** on the server. No Python packages to install.
+- **Python 3.9 or newer** on the server (the code avoids newer syntax; CI runs the tests on 3.10, 3.12 and 3.13). No Python packages to install.
 - **At least one agent harness** installed on the server and logged in: [OpenCode](https://opencode.ai), [Codex](https://github.com/openai/codex) (through the `codex-acp` adapter) or [Claude Code](https://www.anthropic.com/claude-code) (through the `claude-agent-acp` adapter). The Codex and Claude adapters are fetched with `npx`, so Node.js is needed for those two.
 - **HTTPS in front of the service.** Buzz only lets a plugin call an exact HTTPS address. A private network option such as [Tailscale Serve](https://tailscale.com/kb/1242/tailscale-serve) works well; a reverse proxy with a certificate also works.
 - **A Buzz desktop app with plugin support** (Settings, Plugins).
