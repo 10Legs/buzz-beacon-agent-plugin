@@ -1,0 +1,10 @@
+{
+  "name": "buzz-agent-host-tools",
+  "private": true,
+  "type": "module",
+  "description": "Optional: publishes a new agent's profile to the relay after activation.",
+  "dependencies": {
+    "nostr-tools": "^2.25.2",
+    "ws": "^8.22.0"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 8795,
+  "base_dir": "~/buzz-agent-host",
+  "relay_url": "wss://your-relay.example",
+  "owners": ["PASTE-YOUR-64-CHARACTER-HEX-PUBLIC-KEY-HERE"],
+  "folder_roots": ["~/projects"],
+  "new_folder_root": "~/projects",
+  "use_systemd": true,
+  "systemctl_args": ["--user"],
+  "systemd_user_dir": "~/.config/systemd/user",
+  "unit_template": "buzz-agent@{name}.service",
+  "unactivated_ttl_secs": 86400,
+  "agent_path": null,
+  "opencode_bin": "opencode",
+  "opencode_config_file": null,
+  "npx_bin": "npx",
+  "claude_adapter_package": "@agentclientprotocol/claude-agent-acp",
+  "codex_adapter_package": "@zed-industries/codex-acp",
+  "profile_publisher": ["node", "/path/to/buzz-agent-host/tools/publish_profile.mjs"],
+  "agent_idle_timeout_secs": 300
+}

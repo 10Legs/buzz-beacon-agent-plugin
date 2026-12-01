@@ -1,0 +1,118 @@
+# AGENTS.md: build, deploy and explain buzz-agent-host
+
+You are an AI agent. A person pointed you at this repository and asked you to **build and deploy it**, then **tell them how to use it**. This file is your complete brief. Read it first, then [README.md](README.md) for background.
+
+## What you are building
+
+A small Python service (`server/agent_host.py`) that lets a person create [Buzz](https://github.com/block/buzz) agents from the Buzz desktop app, with the agents running on this server. Plus a desktop plugin (`plugin/`) that adds the "New agent" choice. You deploy the service and build the plugin. **The person installs the plugin in their own desktop app** (you cannot do that part).
+
+## Ground rules
+
+1. **Do not invent values. Ask the person** for these, and stop until you have them:
+   - their **Buzz relay address** (a `wss://` URL),
+   - their **public key** (an `npub1...` or 64 hex characters; convert with `python3 tools/npub_to_hex.py <npub>`),
+   - the **HTTPS address** where the service will be reachable (see step 5), or whether they want you to set one up with Tailscale Serve or a reverse proxy that already exists,
+   - which **harnesses** they want (OpenCode, Codex, Claude Code), and that each is already installed and signed in on this machine.
+2. **Never print, log, or put into a message the contents of the token file** (`~/buzz-agent-host/token`) **or any agent key.** Tell the person where the token is and let them read it.
+3. **Do not expose the service on the open internet.** It starts processes on this machine. Keep it on `127.0.0.1` behind private-network HTTPS unless the person explicitly decides otherwise.
+4. Do not edit anything outside `~/buzz-agent-host`, the user's systemd unit folder, and the one HTTPS front-end entry for this service.
+5. If a check below fails, **stop and report the exact output**. Do not work around it, and do not weaken a check to make it pass.
+
+## Steps
+
+Run each check. The expected result is given.
+
+### 1. Check the machine
+
+```sh
+python3 --version                      # 3.9 or newer
+systemctl --user is-system-running     # "running" or "degraded" (a user session exists)
+loginctl show-user "$USER" -p Linger   # Linger=yes keeps user services alive after logout; if "no", ask before running: loginctl enable-linger "$USER"
+command -v buzz-acp                    # the Buzz agent runner; if missing, tell the person it must be built from https://github.com/block/buzz (crates/buzz-acp) or installed from a release
+command -v opencode npx                # at least the harness the person chose; npx (Node.js) is needed for Claude Code and Codex
+```
+
+### 2. Configure
+
+```sh
+git clone https://github.com/10Legs/buzz-agent-host.git ~/buzz-agent-host     # skip if you are already in a checkout
+cd ~/buzz-agent-host
+cp config.example.json config.json
+```
+
+Edit `config.json`: set `relay_url`, put the person's hex public key in `owners`, set `folder_roots` and `new_folder_root` to where they want agent folders. Remove `profile_publisher` unless you also do step 6. Then:
+
+```sh
+python3 server/agent_host.py --config config.json --init      # creates folders and the token; prints only the token's PATH
+```
+
+### 3. Test
+
+```sh
+python3 -m unittest discover tests        # expect: OK. This needs no network and touches nothing outside a temp folder.
+```
+
+### 4. Run it as a service
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp deploy/buzz-agent@.service.example ~/.config/systemd/user/buzz-agent@.service
+cp deploy/agent-host.service.example  ~/.config/systemd/user/agent-host.service
+```
+
+Edit both copies: in `buzz-agent@.service` set `ExecStart` to the real path of `buzz-acp` (`command -v buzz-acp`) and make `EnvironmentFile` match `base_dir`; in `agent-host.service` fix the two paths. Then:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now agent-host.service
+systemctl --user is-active agent-host.service                                  # active
+curl -s http://127.0.0.1:8795/health                                           # {"ok": true}
+curl -s -H "Authorization: Bearer $(cat ~/buzz-agent-host/token)" \
+     http://127.0.0.1:8795/info | python3 -m json.tool                         # shows relay_url, harnesses, folder_roots
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8795/info            # 401 without the token
+```
+
+Do not paste the output of the `/info` call that used the token into a message unless it is what the person asked for; it contains no secrets, but the habit matters.
+
+### 5. Put HTTPS in front of it
+
+Follow "Exposing the service over HTTPS" in the README with the address the person chose. Verify from this machine:
+
+```sh
+curl -s https://<their-address>/health                     # {"ok": true}
+```
+
+### 6. Optional: profile publishing
+
+Only if the person wants each new agent's profile published automatically:
+
+```sh
+(cd tools && npm install)
+```
+
+and keep `profile_publisher` in `config.json` pointing at `tools/publish_profile.mjs`, then `systemctl --user restart agent-host.service`.
+
+### 7. Build the plugin
+
+Follow [docs/PLUGIN.md](docs/PLUGIN.md): run `scripts/build_plugin.py` with the HTTPS address from step 5, and give the person the resulting folder path (and, if they are on another computer, how to copy it).
+
+### 8. Prove it works end to end, without the app
+
+You can exercise the whole lifecycle with the test suite (step 3). You cannot create a real agent without the person's signature, so **do not try to fake an activation**. The first real activation happens from their desktop app.
+
+## What to tell the person when you are done
+
+Give them exactly this, filled in:
+
+1. **What is running:** the service `agent-host.service` on this machine, listening on `127.0.0.1:8795`, reachable at `https://<address>`. Its data is in `~/buzz-agent-host`; the activity log is `~/buzz-agent-host/audit.log`; the token is the file `~/buzz-agent-host/token` (tell them to `cat` it themselves, you did not print it).
+2. **Install the plugin** (Settings, Plugins, add the folder you built), approve the one network address it asks for, open its Settings card, paste the token, press **Test connection**. Expect "Connected".
+3. **Create an agent:** New agent, choose the hosted type this plugin adds, fill in the form, **Create**. It should be online within about a minute. Then **add it to a channel and mention it**: a new agent has no channels and idles until it has one.
+4. **Edit or delete** from the app. Delete stops the agent and removes its key; **its folder is kept**.
+5. **Where to look if it fails:** `journalctl --user -u agent-host` and `~/buzz-agent-host/audit.log`; see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+6. **What is not covered:** installing or logging in the harnesses, and putting agents in channels; those are theirs.
+
+## Things you must not do
+
+- Do not add your own signature or key as an owner, and do not edit `owners` beyond what the person told you.
+- Do not disable the token, loosen `folder_roots`, or change the reserved-name list in `agent_host.py` to get something working. Report instead.
+- Do not run the service as root.

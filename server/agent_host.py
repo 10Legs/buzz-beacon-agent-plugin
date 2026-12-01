@@ -1,0 +1,687 @@
+#!/usr/bin/env python3
+"""buzz-agent-host: create and manage Buzz agents that run on a server you control.
+
+A small HTTP service, Python 3 standard library only. The Buzz desktop plugin in ../plugin calls it, so a
+person can click "New agent" in Buzz and get an agent running on this machine, owned by them, without the
+agent's private key ever touching their laptop.
+
+  POST   /provision   {name, harness, folder, ...}   -> {pubkey}   agent created, NOT started
+  POST   /activate    {pubkey, auth}                 -> {ok}       owner-signed auth tag verified, unit started
+  GET    /agent/<pubkey>                              -> config     (secret env values are never returned)
+  PUT    /agent/<pubkey>   {fields}                   -> {ok}       edit; restarts the agent if it is running
+  DELETE /agent/<pubkey>                              -> {ok}       stops it and deletes its key; the folder is kept
+  GET    /info                                        -> {version, relay_url, harnesses, folder_roots, ...}  (token needed)
+  GET    /health                                      -> {ok: true}  (no token; for monitoring)
+
+Security model, in short (full version in docs/SECURITY.md):
+  * every request except /health needs "Authorization: Bearer <token>";
+  * /activate also needs the owner's own signature (a NIP-OA auth tag), checked against an allowlist;
+  * names, paths and env var names are validated; nothing user-supplied reaches a shell;
+  * secrets are written mode 600 and never logged or returned.
+
+Run:  agent_host.py --config config.json [--init]
+"""
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets as pysecrets
+import shutil
+import subprocess
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+VERSION = "0.1.0"
+HARNESSES = ("opencode", "codex", "claude")
+NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
+ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+BLOCKED_ENV_EXACT = {"PATH", "HOME", "SHELL", "USER", "LOGNAME", "PWD", "IFS", "ENV", "BASH_ENV",
+                     "PYTHONPATH", "NODE_OPTIONS", "ANTHROPIC_MODEL", "OPENCODE_CONFIG"}
+BLOCKED_ENV_PREFIX = ("BUZZ_", "LD_", "DYLD_", "SYSTEMD_")
+RESERVED_NAMES = {"new", "list", "all", "root", "admin", "health"}
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
+MAX_BODY = 256 * 1024
+
+CREATE_FIELDS = {"name", "display_name", "description", "avatar_url", "system_prompt", "harness", "model",
+                 "provider", "effort_level", "respond_to", "respond_to_allowlist", "session_policy",
+                 "parallelism", "name_pool", "env_vars", "folder", "owner"}
+EDIT_FIELDS = (CREATE_FIELDS - {"name", "harness", "folder", "owner"}) | {
+    "agent_command", "agent_args", "auto_restart_on_config_change"}
+
+DEFAULT_CONFIG = {
+    "listen_host": "127.0.0.1",
+    "listen_port": 8795,
+    # Everything the service owns lives under base_dir: agents/ (env files, launchers, prompts, state),
+    # secrets/ (agent keys), audit.log, token.
+    "base_dir": "~/buzz-agent-host",
+    "relay_url": "wss://your-relay.example",
+    # 64-char hex public keys allowed to create agents. Your own key, from the Buzz app.
+    "owners": [],
+    # Existing folders an agent may be pointed at must resolve inside one of these.
+    "folder_roots": ["~/projects"],
+    # "Create a new folder" makes <new_folder_root>/<agent name>.
+    "new_folder_root": "~/projects",
+    "use_systemd": True,
+    "systemctl_args": ["--user"],
+    "systemd_user_dir": "~/.config/systemd/user",
+    # One template unit runs every agent, see deploy/buzz-agent@.service.example.
+    "unit_template": "buzz-agent@{name}.service",
+    "unactivated_ttl_secs": 24 * 3600,
+    # PATH given to the agents. Default: the PATH this service runs with.
+    "agent_path": None,
+    # How each harness is started. {opencode_bin}/{npx_bin} are resolved from PATH if not set.
+    "opencode_bin": "opencode",
+    "opencode_config_file": None,
+    "npx_bin": "npx",
+    "claude_adapter_package": "@agentclientprotocol/claude-agent-acp",
+    "codex_adapter_package": "@zed-industries/codex-acp",
+    # Optional: publishes the agent's profile (kind:0) after activation. A command list; see docs/INSTALL.md.
+    "profile_publisher": None,
+    "agent_idle_timeout_secs": 300,
+}
+
+
+class ApiError(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code, self.msg = code, msg
+
+
+# ------------------------------------------------------------------ configuration
+class Cfg:
+    def __init__(self, raw):
+        c = {**DEFAULT_CONFIG, **raw}
+        self.raw = c
+        self.listen_host = c["listen_host"]
+        self.listen_port = int(c["listen_port"])
+        self.base = Path(os.path.expanduser(c["base_dir"])).resolve()
+        self.agents = self.base / "agents"
+        self.secrets = self.base / "secrets"
+        self.prompts = self.agents / "prompts"
+        self.state = self.agents / ".state"
+        self.audit_path = self.base / "audit.log"
+        self.token_file = Path(os.path.expanduser(c.get("token_file") or str(self.base / "token")))
+        self.relay_url = c["relay_url"]
+        self.owners = {o.lower() for o in c["owners"]}
+        self.roots = [Path(os.path.expanduser(p)).resolve() for p in c["folder_roots"]]
+        self.new_folder_root = Path(os.path.expanduser(c["new_folder_root"])).resolve()
+        self.use_systemd = bool(c["use_systemd"])
+        self.systemctl_args = list(c["systemctl_args"])
+        self.units_dir = Path(os.path.expanduser(c["systemd_user_dir"]))
+        self.unit_template = c["unit_template"]
+        self.ttl = int(c["unactivated_ttl_secs"])
+        self.agent_path = c["agent_path"] or os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+        self.opencode_bin = c["opencode_bin"]
+        self.opencode_config_file = c["opencode_config_file"]
+        self.npx_bin = c["npx_bin"]
+        self.claude_pkg = c["claude_adapter_package"]
+        self.codex_pkg = c["codex_adapter_package"]
+        self.profile_publisher = c["profile_publisher"]
+        self.idle_timeout = int(c["agent_idle_timeout_secs"])
+        for o in self.owners:
+            if not HEX64.match(o):
+                raise SystemExit(f"config: owner {o!r} is not a 64-character hex public key")
+
+    def unit(self, name):
+        return self.unit_template.format(name=name)
+
+
+CFG = None  # set in main() / by tests
+
+
+def audit(event, **kw):
+    kw.pop("env_vars", None)  # names only, never values; callers pass env_names
+    CFG.audit_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(CFG.audit_path, "a") as f:
+        f.write(json.dumps({"ts": int(time.time()), "event": event, **kw}) + "\n")
+
+
+# ------------------------------------------------------------------ secp256k1 / BIP-340 (pure Python)
+_P = 2**256 - 2**32 - 977
+_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+      0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+
+def _add(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    if a[0] == b[0] and a[1] != b[1]:
+        return None
+    if a == b:
+        lam = 3 * a[0] * a[0] * pow(2 * a[1], _P - 2, _P) % _P
+    else:
+        lam = (b[1] - a[1]) * pow(b[0] - a[0], _P - 2, _P) % _P
+    x = (lam * lam - a[0] - b[0]) % _P
+    return x, (lam * (a[0] - x) - a[1]) % _P
+
+
+def _mul(pt, k):
+    r = None
+    while k:
+        if k & 1:
+            r = _add(r, pt)
+        pt = _add(pt, pt)
+        k >>= 1
+    return r
+
+
+def _tagged(tag, data):
+    t = hashlib.sha256(tag.encode()).digest()
+    return hashlib.sha256(t + t + data).digest()
+
+
+def pubkey_of(secret_hex):
+    """x-only public key (64 hex chars) of a 32-byte secret key."""
+    d = int(secret_hex, 16)
+    if not 1 <= d < _N:
+        raise ApiError(500, "bad secret key")
+    return f"{_mul(_G, d)[0]:064x}"
+
+
+def schnorr_verify(pub32: bytes, msg32: bytes, sig64: bytes) -> bool:
+    try:
+        x = int.from_bytes(pub32, "big")
+        if x >= _P:
+            return False
+        y2 = (pow(x, 3, _P) + 7) % _P
+        y = pow(y2, (_P + 1) // 4, _P)
+        if y * y % _P != y2:
+            return False
+        pt = (x, y if y % 2 == 0 else _P - y)
+        r, s = int.from_bytes(sig64[:32], "big"), int.from_bytes(sig64[32:], "big")
+        if r >= _P or s >= _N:
+            return False
+        e = int.from_bytes(_tagged("BIP0340/challenge", sig64[:32] + pub32 + msg32), "big") % _N
+        R = _add(_mul(_G, s), _mul(pt, _N - e))
+        return R is not None and R[1] % 2 == 0 and R[0] == r
+    except Exception:
+        return False
+
+
+def auth_message(agent_pub, conditions):
+    """NIP-OA: the owner signs sha256('nostr:agent-auth:<agent pubkey>:<conditions>')."""
+    return hashlib.sha256(f"nostr:agent-auth:{agent_pub}:{conditions}".encode()).digest()
+
+
+def verify_auth_tag(tag, agent_pub, owners):
+    """tag = ["auth", owner_hex, conditions, sig_hex]. Returns the owner's key if it is allowed and signed."""
+    if not (isinstance(tag, list) and len(tag) == 4 and tag[0] == "auth"):
+        raise ApiError(400, "auth must be [\"auth\", owner, conditions, sig]")
+    _, owner, cond, sig = tag
+    if not (isinstance(owner, str) and HEX64.match(owner) and isinstance(sig, str) and re.match(r"^[0-9a-f]{128}$", sig)):
+        raise ApiError(400, "malformed auth tag")
+    if not isinstance(cond, str) or "\n" in cond or len(cond) > 512:
+        raise ApiError(400, "malformed auth conditions")
+    if owner not in owners:
+        raise ApiError(403, "owner not allowed to create agents here")
+    if not schnorr_verify(bytes.fromhex(owner), auth_message(agent_pub, cond), bytes.fromhex(sig)):
+        raise ApiError(403, "auth signature does not verify")
+    return owner
+
+
+# ------------------------------------------------------------------ helpers
+def run(*cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=60, **kw)
+
+
+def systemctl(*args):
+    if not CFG.use_systemd:
+        return 0
+    return run("systemctl", *CFG.systemctl_args, *args).returncode
+
+
+def env_quote(v: str) -> str:
+    """systemd EnvironmentFile double-quote form: round-trips quotes, $, backslashes and #."""
+    return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def sh_quote(s):
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+
+
+def write_file(path: Path, text: str, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(path, mode)
+
+
+def existing_workdirs():
+    """Working directories already claimed by other agents."""
+    out = set()
+    for d in CFG.units_dir.glob("*.service.d"):
+        for f in d.glob("*.conf"):
+            for m in re.finditer(r"^WorkingDirectory=(.+)$", f.read_text(), re.M):
+                out.add(str(Path(m.group(1)).resolve()))
+    for f in CFG.state.glob("*.json"):
+        try:
+            out.add(json.loads(f.read_text())["workdir"])
+        except Exception:
+            pass
+    return out
+
+
+def resolve_folder(name, folder):
+    folder = folder or {"mode": "new"}
+    mode = folder.get("mode", "new")
+    if mode == "new":
+        p = CFG.new_folder_root / name
+        if p.exists() and any(p.iterdir()):
+            raise ApiError(409, f"{p} already exists and is not empty; use folder.mode=existing")
+        return p, True
+    if mode != "existing":
+        raise ApiError(400, "folder.mode must be new|existing")
+    raw = folder.get("path")
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        raise ApiError(400, "folder.path required")
+    p = Path(raw)
+    if not p.is_absolute():
+        raise ApiError(400, "folder.path must be absolute")
+    if ".." in p.parts:
+        raise ApiError(400, "folder.path may not contain ..")
+    if not p.exists() or not p.is_dir():
+        raise ApiError(400, "folder.path does not exist")
+    real = p.resolve()  # follows symlinks: the real location must be inside a root
+    if real in CFG.roots or not any(r in real.parents for r in CFG.roots):
+        raise ApiError(403, "folder must be inside " + " or ".join(str(r) for r in CFG.roots))
+    if str(real) in existing_workdirs():
+        raise ApiError(409, "folder is already another agent's working directory")
+    return real, False
+
+
+def validate_env_vars(ev):
+    if ev is None:
+        return {}
+    if not isinstance(ev, dict) or len(ev) > 64:
+        raise ApiError(400, "env_vars must be an object (max 64)")
+    for k, v in ev.items():
+        if not isinstance(k, str) or not ENV_NAME_RE.match(k):
+            raise ApiError(400, f"bad env var name {k!r}")
+        if k in BLOCKED_ENV_EXACT or k.startswith(BLOCKED_ENV_PREFIX):
+            raise ApiError(400, f"env var {k} is reserved")
+        if not isinstance(v, str) or len(v) > 4096 or re.search(r"[\n\r\x00]", v):
+            raise ApiError(400, f"bad value for {k} (string, no newlines, <=4096)")
+    return ev
+
+
+def validate_config(cfg, creating):
+    allowed = CREATE_FIELDS if creating else EDIT_FIELDS
+    unknown = set(cfg) - allowed
+    if unknown:
+        raise ApiError(400, "unsupported field(s): " + ", ".join(sorted(unknown)))
+    out = {}
+    if creating:
+        name = cfg.get("name")
+        if not isinstance(name, str) or not NAME_RE.match(name) or name in RESERVED_NAMES:
+            raise ApiError(400, "name must match [a-z][a-z0-9-]{1,30}")
+        out["name"] = name
+        if cfg.get("harness") not in HARNESSES:
+            raise ApiError(400, "harness must be one of " + ", ".join(HARNESSES))
+        out["harness"] = cfg["harness"]
+    if cfg.get("name_pool"):
+        raise ApiError(400, "name_pool is not supported by buzz-acp")
+    if cfg.get("provider"):
+        raise ApiError(400, "provider is only used by the buzz-agent harness, which this service does not offer")
+    if "agent_command" in cfg or "agent_args" in cfg:
+        raise ApiError(400, "agent_command/agent_args are only for the custom harness, which this service does not offer")
+    if "display_name" in cfg:
+        dn = cfg["display_name"]
+        if not isinstance(dn, str) or not dn.strip() or len(dn) > 64 or re.search(r"[\x00-\x1f]", dn):
+            raise ApiError(400, "display_name must be 1-64 chars, no control characters")
+        out["display_name"] = dn.strip()
+    for k, mx in (("description", 280), ("system_prompt", 64 * 1024), ("avatar_url", 2048)):
+        if k in cfg:
+            if not isinstance(cfg[k], str) or len(cfg[k]) > mx or "\x00" in cfg[k]:
+                raise ApiError(400, f"{k} must be a string <= {mx}")
+            out[k] = cfg[k]
+    if cfg.get("avatar_url") and not re.match(r"^https?://", cfg["avatar_url"]):
+        raise ApiError(400, "avatar_url must be http(s)")
+    if cfg.get("model") is not None:
+        if not isinstance(cfg["model"], str) or not MODEL_RE.match(cfg["model"]):
+            raise ApiError(400, "bad model id")
+        out["model"] = cfg["model"]
+    if cfg.get("effort_level") is not None:
+        if not isinstance(cfg["effort_level"], str) or not re.match(r"^[a-z0-9_-]{1,24}$", cfg["effort_level"]):
+            raise ApiError(400, "bad effort_level")
+        out["effort_level"] = cfg["effort_level"]
+    if "respond_to" in cfg:
+        if cfg["respond_to"] not in ("owner-only", "anyone", "allowlist"):
+            raise ApiError(400, "respond_to must be owner-only|anyone|allowlist")
+        out["respond_to"] = cfg["respond_to"]
+    al = cfg.get("respond_to_allowlist")
+    if al is not None:
+        if not isinstance(al, list) or not all(isinstance(x, str) and HEX64.match(x) for x in al) or len(al) > 64:
+            raise ApiError(400, "respond_to_allowlist must be a list of 64-char hex pubkeys")
+        out["respond_to_allowlist"] = al
+    if out.get("respond_to") == "allowlist" and not al:
+        raise ApiError(400, "allowlist mode needs at least one pubkey")
+    if "session_policy" in cfg:
+        if cfg["session_policy"] not in ("channel", "thread"):
+            raise ApiError(400, "session_policy must be channel|thread")
+        out["session_policy"] = cfg["session_policy"]
+    if "parallelism" in cfg:
+        p = cfg["parallelism"]
+        if not isinstance(p, int) or isinstance(p, bool) or not 1 <= p <= 32:
+            raise ApiError(400, "parallelism must be 1..32")
+        out["parallelism"] = p
+    if "env_vars" in cfg:
+        out["env_vars"] = validate_env_vars(cfg["env_vars"])
+    if "auto_restart_on_config_change" in cfg:
+        out["auto_restart_on_config_change"] = bool(cfg["auto_restart_on_config_change"])
+    return out
+
+
+def launcher_text(name, harness, workdir, model):
+    head = (f"#!/bin/bash\n# {name}-launch: generated by buzz-agent-host ({harness})\n"
+            f"export PATH={sh_quote(CFG.agent_path)}\ncd {sh_quote(str(workdir))} || exit 1\n")
+    if harness == "claude":
+        m = f"export ANTHROPIC_MODEL={sh_quote(model)}\n" if model else ""
+        return head + m + f'exec {sh_quote(CFG.npx_bin)} -y {sh_quote(CFG.claude_pkg)} "$@"\n'
+    if harness == "codex":
+        model_arg = 'model="' + model + '"' if model else None
+        c = f" -c {sh_quote(model_arg)}" if model_arg else ""
+        return head + f'exec {sh_quote(CFG.npx_bin)} -y {sh_quote(CFG.codex_pkg)}{c} "$@"\n'
+    oc = f"export OPENCODE_CONFIG={sh_quote(CFG.opencode_config_file)}\n" if CFG.opencode_config_file else ""
+    return head + oc + f'exec {sh_quote(CFG.opencode_bin)} "$@"\n'
+
+
+def render_env(name, st, key, cfg):
+    """The agent's systemd EnvironmentFile. Always queue mode: one turn at a time per agent."""
+    L = [f"BUZZ_RELAY_URL={CFG.relay_url}", f"BUZZ_PRIVATE_KEY={key}",
+         f"BUZZ_ACP_AGENT_COMMAND={CFG.agents}/{name}-launch",
+         "BUZZ_ACP_AGENT_ARGS=" + ("acp" if cfg["harness"] == "opencode" else ""),
+         f"BUZZ_ACP_AGENT_OWNER={st.get('owner') or ''}",
+         f"BUZZ_ACP_SYSTEM_PROMPT_FILE={CFG.prompts}/{name}.md",
+         "BUZZ_ACP_SUBSCRIBE=mentions", "BUZZ_ACP_DEDUP=queue",
+         "BUZZ_ACP_MULTIPLE_EVENT_HANDLING=queue",
+         f"BUZZ_ACP_RESPOND_TO={cfg.get('respond_to', 'owner-only')}"]
+    if cfg.get("respond_to_allowlist"):
+        L.append("BUZZ_ACP_RESPOND_TO_ALLOWLIST=" + ",".join(cfg["respond_to_allowlist"]))
+    if cfg.get("model") and cfg["harness"] == "opencode":
+        L.append(f"BUZZ_ACP_MODEL={cfg['model']}")
+    if cfg.get("effort_level"):
+        L.append(f"BUZZ_ACP_EFFORT_LEVEL={cfg['effort_level']}")
+    if cfg.get("session_policy"):
+        L.append(f"BUZZ_ACP_SESSION_POLICY={cfg['session_policy']}")
+    if cfg.get("parallelism"):
+        L.append(f"BUZZ_ACP_AGENTS={cfg['parallelism']}")
+    L.append(f"PATH={CFG.agent_path}")
+    L.append(f"BUZZ_ACP_IDLE_TIMEOUT={CFG.idle_timeout}")
+    for k, v in sorted(cfg.get("env_vars", {}).items()):
+        L.append(f"{k}={env_quote(v)}")
+    tag = CFG.secrets / f"{name}.authtag"
+    if tag.exists():
+        L += ["", f"BUZZ_AUTH_TAG={tag.read_text().strip()}"]
+    return "\n".join(L) + "\n"
+
+
+def load_state(pub):
+    if not HEX64.match(pub or ""):
+        raise ApiError(400, "bad pubkey")
+    for f in CFG.state.glob("*.json"):
+        st = json.loads(f.read_text())
+        if st["pubkey"] == pub:
+            return st
+    raise ApiError(404, "no such agent")
+
+
+def save_state(st):
+    write_file(CFG.state / f"{st['name']}.json", json.dumps(st, indent=1))
+
+
+def write_agent_files(st, cfg):
+    name = st["name"]
+    key = (CFG.secrets / f"{name}.key").read_text().strip()
+    write_file(CFG.prompts / f"{name}.md", cfg.get("system_prompt") or
+               f"You are {name}, an agent on this Buzz relay. Your role is being defined by your owner.\n")
+    write_file(CFG.agents / f"{name}-launch", launcher_text(name, cfg["harness"], st["workdir"], cfg.get("model")), 0o755)
+    write_file(CFG.agents / f"{name}.env", render_env(name, st, key, cfg))
+    write_file(CFG.units_dir / f"{CFG.unit(name)}.d" / "override.conf",
+               f"[Service]\nWorkingDirectory={st['workdir']}\n", 0o644)
+
+
+# ------------------------------------------------------------------ operations
+def gc_unactivated():
+    for f in CFG.state.glob("*.json"):
+        st = json.loads(f.read_text())
+        if st["status"] == "provisioned" and time.time() - st["created"] > CFG.ttl:
+            try:
+                destroy(st)
+                audit("gc", name=st["name"])
+            except Exception as e:  # never let GC break a request
+                audit("gc_error", name=st["name"], error=str(e))
+
+
+def provision(body):
+    gc_unactivated()
+    cfg = validate_config(body, creating=True)
+    name = cfg["name"]
+    if (CFG.agents / f"{name}.env").exists() or (CFG.state / f"{name}.json").exists():
+        raise ApiError(409, "an agent with that name already exists")
+    workdir, is_new = resolve_folder(name, body.get("folder"))
+    cfg.setdefault("respond_to", "owner-only")
+    key = pysecrets.token_hex(32)
+    pub = pubkey_of(key)
+    if is_new:
+        workdir.mkdir(parents=True, exist_ok=True)
+    st = {"name": name, "pubkey": pub, "owner": None, "status": "provisioned", "created": int(time.time()),
+          "workdir": str(workdir), "workdir_created": is_new,
+          "config": {k: v for k, v in cfg.items() if k != "env_vars"},
+          "env_names": sorted(cfg.get("env_vars", {})),
+          "secret_env": cfg.get("env_vars", {})}  # state files are mode 600 so edits can re-render the env file
+    write_file(CFG.secrets / f"{name}.key", key)
+    write_file(CFG.secrets / f"{name}.pub", pub)
+    save_state(st)
+    write_agent_files(st, {**cfg, "env_vars": st["secret_env"]})
+    audit("provision", name=name, pubkey=pub, harness=cfg["harness"], env_names=st["env_names"])
+    return {"pubkey": pub, "name": name, "workdir": str(workdir)}
+
+
+def activate(body):
+    pub = body.get("pubkey")
+    st = load_state(pub)
+    if st["status"] != "provisioned":
+        raise ApiError(409, f"agent is {st['status']}")
+    owner = verify_auth_tag(body.get("auth"), pub, CFG.owners)
+    name = st["name"]
+    write_file(CFG.secrets / f"{name}.authtag", json.dumps(body["auth"], separators=(",", ":")))
+    st["owner"], st["status"] = owner, "active"
+    save_state(st)
+    write_agent_files(st, {**st["config"], "env_vars": st.get("secret_env", {})})
+    systemctl("daemon-reload")
+    rc = systemctl("enable", "--now", CFG.unit(name))
+    audit("activate", name=name, pubkey=pub, owner=owner, systemctl_rc=rc)
+    publish_profile(st)
+    return {"ok": True, "name": name}
+
+
+def publish_profile(st):
+    """Self-signed kind:0 profile carrying the auth tag, so the app lists the agent as the owner's."""
+    if not CFG.profile_publisher:
+        return
+    cfg, name = st["config"], st["name"]
+    cmd = [str(x) for x in CFG.profile_publisher] + [
+        "--relay", CFG.relay_url, "--authtag-file", str(CFG.secrets / f"{name}.authtag"),
+        "--name", cfg.get("display_name") or name, "--about", cfg.get("description", "")]
+    if cfg.get("avatar_url"):
+        cmd += ["--picture", cfg["avatar_url"]]
+    env = {**os.environ, "BUZZ_AGENT_SEC": (CFG.secrets / f"{name}.key").read_text().strip()}
+    try:
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+        audit("profile", name=name, rc=r.returncode)
+    except Exception as e:
+        audit("profile", name=name, rc=-1, error=type(e).__name__)
+
+
+def info():
+    """What a client needs to fill in its form and to check that its token works. Needs the token."""
+    return {"name": "buzz-agent-host", "version": VERSION, "relay_url": CFG.relay_url, "harnesses": list(HARNESSES),
+            "folder_roots": [str(r) for r in CFG.roots], "new_folder_root": str(CFG.new_folder_root),
+            "new_folder_template": str(CFG.new_folder_root / "<name>")}
+
+
+def public_view(st):
+    return {"name": st["name"], "pubkey": st["pubkey"], "owner": st["owner"], "status": st["status"],
+            "folder": st["workdir"], "config": dict(st["config"]),
+            "env_vars": {k: {"set": True} for k in st.get("secret_env", {})}}
+
+
+def edit(pub, body):
+    st = load_state(pub)
+    cfg_in = validate_config(body, creating=False)
+    cfg = dict(st["config"])
+    env_vars = dict(st.get("secret_env", {}))
+    for k, v in cfg_in.items():
+        if k == "env_vars":
+            env_vars.update(v)  # omit = keep, send = replace
+        else:
+            cfg[k] = v
+    if cfg.get("respond_to") == "allowlist" and not cfg.get("respond_to_allowlist"):
+        raise ApiError(400, "allowlist mode needs at least one pubkey")
+    st["config"], st["secret_env"], st["env_names"] = cfg, env_vars, sorted(env_vars)
+    save_state(st)
+    write_agent_files(st, {**cfg, "env_vars": env_vars})
+    restarted = False
+    if st["status"] == "active" and cfg.get("auto_restart_on_config_change", True):
+        systemctl("daemon-reload")
+        systemctl("restart", CFG.unit(st["name"]))
+        restarted = True
+    if st["status"] == "active" and {"display_name", "description", "avatar_url"} & set(cfg_in):
+        publish_profile(st)
+    audit("edit", name=st["name"], fields=sorted(cfg_in), env_names=st["env_names"], restarted=restarted)
+    return {"ok": True, "restarted": restarted}
+
+
+def destroy(st):
+    name = st["name"]
+    systemctl("disable", "--now", CFG.unit(name))
+    for p in (CFG.agents / f"{name}.env", CFG.agents / f"{name}-launch", CFG.prompts / f"{name}.md",
+              CFG.secrets / f"{name}.key", CFG.secrets / f"{name}.pub", CFG.secrets / f"{name}.authtag",
+              CFG.state / f"{name}.json"):
+        p.unlink(missing_ok=True)
+    shutil.rmtree(CFG.units_dir / f"{CFG.unit(name)}.d", ignore_errors=True)
+    systemctl("daemon-reload")
+    # the agent's folder is always kept
+
+
+def delete(pub):
+    st = load_state(pub)
+    destroy(st)
+    audit("delete", name=st["name"], pubkey=pub)
+    return {"ok": True, "folder_kept": st["workdir"]}
+
+
+# ------------------------------------------------------------------ http
+class Handler(BaseHTTPRequestHandler):
+    server_version = "buzz-agent-host"
+
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def authed(self):
+        want = CFG.token_file.read_text().strip() if CFG.token_file.exists() else ""
+        got = self.headers.get("Authorization", "")
+        return bool(want) and got.startswith("Bearer ") and hmac.compare_digest(got[7:], want)
+
+    def handle_any(self, method):
+        try:
+            path = self.path.split("?")[0]
+            if method == "GET" and path == "/health":
+                return self.send(200, {"ok": True})
+            if not self.authed():
+                raise ApiError(401, "bad or missing bearer token")
+            body = {}
+            if method in ("POST", "PUT"):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > MAX_BODY:
+                    raise ApiError(413, "body too large")
+                try:
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                except ValueError:
+                    raise ApiError(400, "invalid JSON")
+                if not isinstance(body, dict):
+                    raise ApiError(400, "body must be an object")
+            m = re.match(r"^/agent/([0-9a-f]{64})$", path)
+            if method == "GET" and path == "/info":
+                return self.send(200, info())
+            if method == "POST" and path == "/provision":
+                return self.send(200, provision(body))
+            if method == "POST" and path == "/activate":
+                return self.send(200, activate(body))
+            if m and method == "GET":
+                return self.send(200, public_view(load_state(m.group(1))))
+            if m and method == "PUT":
+                return self.send(200, edit(m.group(1), body))
+            if m and method == "DELETE":
+                return self.send(200, delete(m.group(1)))
+            raise ApiError(404, "not found")
+        except ApiError as e:
+            self.send(e.code, {"error": e.msg})
+        except Exception as e:
+            audit("error", path=self.path, error=type(e).__name__)
+            self.send(500, {"error": "internal error"})
+
+    def do_GET(self):
+        self.handle_any("GET")
+
+    def do_POST(self):
+        self.handle_any("POST")
+
+    def do_PUT(self):
+        self.handle_any("PUT")
+
+    def do_DELETE(self):
+        self.handle_any("DELETE")
+
+
+def init_dirs():
+    for d in (CFG.agents, CFG.secrets, CFG.prompts, CFG.state):
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+    if not CFG.token_file.exists():
+        write_file(CFG.token_file, pysecrets.token_hex(24) + "\n")
+        print(f"created token: {CFG.token_file} (paste it into the plugin's settings once)")
+    else:
+        print(f"token exists: {CFG.token_file}")
+
+
+def load_config(path):
+    raw = json.loads(Path(path).read_text()) if path else {}
+    return Cfg(raw)
+
+
+def main(argv=None):
+    global CFG
+    ap = argparse.ArgumentParser(description="buzz-agent-host")
+    ap.add_argument("--config", default=os.environ.get("AGENT_HOST_CONFIG"), help="path to config.json")
+    ap.add_argument("--init", action="store_true", help="create the data folders and a token, then exit")
+    args = ap.parse_args(argv)
+    CFG = load_config(args.config)
+    init_dirs()
+    if args.init:
+        return
+    if not CFG.owners:
+        sys.exit("config: 'owners' is empty. Add your 64-character hex public key; nobody could activate an agent.")
+    print(f"buzz-agent-host on {CFG.listen_host}:{CFG.listen_port} (data: {CFG.base})", flush=True)
+    ThreadingHTTPServer((CFG.listen_host, CFG.listen_port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
