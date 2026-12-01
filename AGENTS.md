@@ -94,7 +94,7 @@ and keep `profile_publisher` in `config.json` pointing at `tools/publish_profile
 
 ### 7. Build the plugin
 
-Follow [docs/PLUGIN.md](docs/PLUGIN.md): run `scripts/build_plugin.py` with the HTTPS address from step 5, and give the person the resulting folder path (and, if they are on another computer, how to copy it).
+Follow [docs/PLUGIN.md](docs/PLUGIN.md): run `python3 scripts/build_plugin.py --origin https://<address-from-step-5>` (add `--label "Name"` if they want a different name than "Self-hosted"). It writes `plugin/dist/agent-host/`. Give the person that folder's path and, if their desktop is another computer, how to copy it (for example `scp -r`). Tell them to add it with **Settings, Plugins, Manage plugins, Add, Browse**.
 
 ### 8. Prove it works end to end, without the app
 

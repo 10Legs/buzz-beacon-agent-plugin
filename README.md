@@ -110,8 +110,8 @@ The plugin can only call an HTTPS address that is written into its manifest when
 **Tailscale (private to your devices):**
 
 ```sh
-tailscale serve --bg --https=10448 http://127.0.0.1:8795     # pick any free port
-# the address is then https://<your-machine>.<your-tailnet>.ts.net:10448
+tailscale serve --bg --https=8443 http://127.0.0.1:8795     # pick any free port
+# the address is then https://<your-machine>.<your-tailnet>.ts.net:8443
 ```
 
 **Any reverse proxy:** proxy one HTTPS hostname to `http://127.0.0.1:8795`, for example with Caddy:
@@ -126,7 +126,14 @@ Do not expose the service on the open internet unless you have thought about it.
 
 ## Installing the plugin
 
-The plugin source is in `plugin/`. Build it for your address, then add it in the app. Full steps, including how to rebuild after a change, are in [docs/PLUGIN.md](docs/PLUGIN.md).
+The plugin source is in `plugin/`. The service's address has to be written into the plugin when it is built (Buzz only lets a plugin call addresses listed in its manifest), so build it for your address, then add it in the app:
+
+```sh
+python3 scripts/build_plugin.py --origin https://agents.example.net:8443 --label "Self-hosted"
+# writes plugin/dist/agent-host/ ; in Buzz: Settings, Plugins, Manage plugins, Add, Browse, pick that folder
+```
+
+Full steps, including how to rebuild after a change, are in [docs/PLUGIN.md](docs/PLUGIN.md).
 
 ## Using it
 
@@ -171,11 +178,11 @@ See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). The audit log (`~/buzz-a
 ```
 server/agent_host.py       the service (Python 3, standard library only)
 tools/publish_profile.mjs  optional: publishes an agent's profile to the relay (Node.js)
-plugin/                    the Buzz desktop plugin source
+plugin/                    the Buzz desktop plugin source (templates; built per address)
 scripts/build_plugin.py    builds the plugin for your service address
 deploy/                    systemd unit examples
 docs/                      API, security, plugin, troubleshooting
-tests/                     the test suite
+tests/                     the test suite (Python unittest; the plugin smoke test also needs Node.js)
 AGENTS.md                  step-by-step instructions for an AI agent to deploy this
 config.example.json        configuration template
 ```
@@ -183,7 +190,8 @@ config.example.json        configuration template
 ## Development
 
 ```sh
-python3 -m unittest discover tests        # all tests; the systemd quoting test runs only inside a user systemd session
+python3 -m unittest discover tests        # all tests; the systemd quoting test runs only inside a user systemd session,
+                                          # and the plugin smoke test only if Node.js is installed
 ```
 
 ## License

@@ -1,0 +1,9 @@
+{
+  "id": "tenlegs.agent-host",
+  "name": "Agent host",
+  "apiVersion": 1,
+  "description": "Adds a hosted agent type whose agents run on a machine you control, through buzz-agent-host.",
+  "host": {
+    "networkOrigins": []
+  }
+}
