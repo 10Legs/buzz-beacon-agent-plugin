@@ -1,4 +1,4 @@
-# buzz-agent-host
+# buzz-beacon-agent-plugin
 
 Create [Buzz](https://github.com/block/buzz) agents from the desktop app and have them run on **a server you control**, owned by you, without the agent's private key ever touching your laptop.
 
@@ -51,8 +51,8 @@ Buzz desktop app ──(HTTPS, bearer token)──▶ agent_host.py ──▶ wr
 ## Quick start
 
 ```sh
-git clone https://github.com/10Legs/buzz-agent-host.git ~/buzz-agent-host
-cd ~/buzz-agent-host
+git clone https://github.com/10Legs/buzz-beacon-agent-plugin.git ~/buzz-beacon-agent-plugin
+cd ~/buzz-beacon-agent-plugin
 
 # 1. Configure. "owners" takes your public key as 64 hex characters. If you have an npub, convert it:
 #    python3 tools/npub_to_hex.py npub1...
@@ -61,7 +61,7 @@ $EDITOR config.json            # set relay_url, owners, folder_roots; delete pro
 
 # 2. Create the data folders and a token (printed once; paste it into the plugin later)
 python3 server/agent_host.py --config config.json --init
-cat ~/buzz-agent-host/token
+cat ~/buzz-beacon-agent-plugin/token
 
 # 3. Run the tests (about ten seconds)
 python3 -m unittest discover tests
@@ -77,7 +77,7 @@ systemctl --user daemon-reload && systemctl --user enable --now agent-host.servi
 
 # 6. Check it
 curl -s http://127.0.0.1:8795/health          # {"ok": true}
-curl -s -H "Authorization: Bearer $(cat ~/buzz-agent-host/token)" http://127.0.0.1:8795/info
+curl -s -H "Authorization: Bearer $(cat ~/buzz-beacon-agent-plugin/token)" http://127.0.0.1:8795/info
 ```
 
 Then put HTTPS in front of it ([next section](#exposing-the-service-over-https)) and [install the plugin](#installing-the-plugin).
@@ -89,7 +89,7 @@ Then put HTTPS in front of it ([next section](#exposing-the-service-over-https))
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `listen_host`, `listen_port` | `127.0.0.1`, `8795` | Where the service listens. Keep it on localhost and put HTTPS in front. |
-| `base_dir` | `~/buzz-agent-host` | Everything the service owns: `agents/` (env files, launchers, prompts, state), `secrets/` (agent keys), `audit.log`, `token`. |
+| `base_dir` | `~/buzz-beacon-agent-plugin` | Everything the service owns: `agents/` (env files, launchers, prompts, state), `secrets/` (agent keys), `audit.log`, `token`. |
 | `relay_url` | none | Your relay's WebSocket address, for example `wss://relay.example.com`. Agents connect here. |
 | `owners` | none | 64-character hex public keys allowed to create agents. **Only these people can activate an agent.** |
 | `folder_roots` | `["~/projects"]` | "Pick an existing folder" must resolve inside one of these. Symlinks and `..` are resolved first. |
@@ -137,7 +137,7 @@ Full steps, including how to rebuild after a change, are in [docs/PLUGIN.md](doc
 
 ## Using it
 
-1. In Buzz, open Settings, find the plugin's card, paste the token from `~/buzz-agent-host/token` (the file the `--init` step made), and press **Test connection**.
+1. In Buzz, open Settings, find the plugin's card, paste the token from `~/buzz-beacon-agent-plugin/token` (the file the `--init` step made), and press **Test connection**.
 2. Start a new agent and choose the hosted type this plugin adds. Fill in the form: a name, the harness (OpenCode, Codex or Claude Code), the model, the instructions, and the folder (create a new one, or pick an existing one inside `folder_roots`).
 3. Create it. The app signs the agent over to you, the service starts it, and it appears online within about a minute.
 4. Add the agent to a channel and mention it. A brand-new agent has no channels, so it stays idle until it is added to one.
@@ -163,7 +163,7 @@ In short (details and the threat model are in [docs/SECURITY.md](docs/SECURITY.m
 
 ## Troubleshooting
 
-See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). The audit log (`~/buzz-agent-host/audit.log`) and `journalctl --user -u agent-host` are the two places to look first.
+See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). The audit log (`~/buzz-beacon-agent-plugin/audit.log`) and `journalctl --user -u agent-host` are the two places to look first.
 
 ## Limitations
 

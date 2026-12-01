@@ -16,7 +16,7 @@ for example for two different agent hosts. Changing the id later is a fresh inst
 """
 import argparse, json, os, re, sys
 
-ap = argparse.ArgumentParser(description="Build the buzz-agent-host Desktop plugin.")
+ap = argparse.ArgumentParser(description="Build the buzz-beacon-agent-plugin Desktop plugin.")
 ap.add_argument("--origin", required=True, help="HTTPS origin of your agent host, e.g. https://agents.example.net:8443")
 ap.add_argument("--label", default="Self-hosted", help='agent type name shown in Desktop (default "Self-hosted")')
 ap.add_argument("--id", dest="plugin_id", default=None, help="plugin id (default from the manifest template)")

@@ -4,7 +4,7 @@ First look in two places:
 
 ```sh
 journalctl --user -u agent-host --since "1 hour ago"        # the service
-tail -n 30 ~/buzz-agent-host/audit.log                      # what it did (provision, activate, edit, delete, profile)
+tail -n 30 ~/buzz-beacon-agent-plugin/audit.log                      # what it did (provision, activate, edit, delete, profile)
 ```
 
 For an individual agent (its short name is `<name>`):
@@ -17,7 +17,7 @@ journalctl --user -u buzz-agent@<name> --since "1 hour ago"
 | Symptom | Likely cause and fix |
 | --- | --- |
 | Plugin says it cannot reach the service | The plugin only calls the exact HTTPS address in its manifest. Rebuild it with the right address (docs/PLUGIN.md). Check `curl https://<address>/health` from the computer that runs the app. If you use Tailscale, is the computer connected? |
-| "Test connection" says the token was rejected (401) | Paste the whole token file's contents, with no spaces. The token is created by `--init` in `~/buzz-agent-host/token`. If you ran `--init` again it kept the old one. |
+| "Test connection" says the token was rejected (401) | Paste the whole token file's contents, with no spaces. The token is created by `--init` in `~/buzz-beacon-agent-plugin/token`. If you ran `--init` again it kept the old one. |
 | Create fails with "owner not allowed to create agents here" (403) | The key signing in the desktop app is not in `owners` in `config.json`. Add its 64-character hex public key (`python3 tools/npub_to_hex.py npub1...`) and restart `agent-host`. |
 | Create fails with "auth signature does not verify" (403) | The signature does not match this agent's key. Usually a stale create attempt: delete the half-created agent in the app and try again. |
 | Create fails with "folder must be inside ..." (403) | The existing folder you picked is outside `folder_roots`, or a symlink leads outside. Add the parent folder to `folder_roots` or pick another. |
@@ -36,7 +36,7 @@ journalctl --user -u buzz-agent@<name> --since "1 hour ago"
 
 ```sh
 python3 -m unittest discover tests                                         # the service's own tests
-curl -s -H "Authorization: Bearer $(cat ~/buzz-agent-host/token)" http://127.0.0.1:8795/info
+curl -s -H "Authorization: Bearer $(cat ~/buzz-beacon-agent-plugin/token)" http://127.0.0.1:8795/info
 systemctl --user list-units 'buzz-agent@*'                                 # every agent's unit
 ```
 

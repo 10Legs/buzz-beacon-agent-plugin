@@ -18,7 +18,7 @@ function host(req) {
   const u = new URL(req.url), b = req.body ? JSON.parse(req.body) : null;
   const ok = (o, s = 200) => ({ status: s, headers: {}, body: JSON.stringify(o) });
   if (u.pathname === "/info" && legacy) return ok({ error: "not found" }, 404);
-  if (u.pathname === "/info") return ok({ name: "buzz-agent-host", version: "0.1.0", relay_url: RELAY + "/", harnesses: ["claude", "codex"], folder_roots: ["/srv/projects"], new_folder_root: "/srv/projects", new_folder_template: "/srv/projects/<name>" });
+  if (u.pathname === "/info") return ok({ name: "buzz-beacon-agent-plugin", version: "0.1.0", relay_url: RELAY + "/", harnesses: ["claude", "codex"], folder_roots: ["/srv/projects"], new_folder_root: "/srv/projects", new_folder_template: "/srv/projects/<name>" });
   if (u.pathname === "/provision") { if (agents[PK]) return ok({ error: "exists" }, 409); agents[PK] = { name: b.name, status: "provisioned", config: b }; return ok({ pubkey: PK }); }
   if (u.pathname === "/activate") { agents[PK].status = "active"; agents[PK].owner = b.auth[1]; return ok({}); }
   const m = u.pathname.match(/^\/agent\/(\w+)$/);

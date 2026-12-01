@@ -1,4 +1,4 @@
-// buzz-agent-host plugin: a hosted agent type whose agents run on a machine you control, through agent_host.py.
+// buzz-beacon-agent-plugin plugin: a hosted agent type whose agents run on a machine you control, through agent_host.py.
 // Desktop calls remote.provision then remote.activate; both go to the agent host over HTTPS.
 // __SERVER_ORIGIN__ and __LABEL__ are filled in by scripts/build_plugin.py.
 // The bearer token lives in this device's localStorage (Settings -> <label> agents), never in code or config.

@@ -1,5 +1,5 @@
 {
-  "name": "buzz-agent-host-tools",
+  "name": "buzz-beacon-agent-plugin-tools",
   "private": true,
   "type": "module",
   "description": "Optional: publishes a new agent's profile to the relay after activation.",

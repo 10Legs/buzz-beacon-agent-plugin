@@ -2,13 +2,13 @@
 #   systemctl --user daemon-reload && systemctl --user enable --now agent-host.service
 # To keep user services running after you log out: loginctl enable-linger $USER
 [Unit]
-Description=buzz-agent-host (create Buzz agents from the desktop app)
+Description=buzz-beacon-agent-plugin (create Buzz agents from the desktop app)
 After=network-online.target
 
 [Service]
 # The agents get this PATH too unless config.json sets "agent_path": put node, npx and opencode on it.
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/bin/python3 %h/buzz-agent-host/server/agent_host.py --config %h/buzz-agent-host/config.json
+ExecStart=/usr/bin/python3 %h/buzz-beacon-agent-plugin/server/agent_host.py --config %h/buzz-beacon-agent-plugin/config.json
 Restart=on-failure
 RestartSec=5
 

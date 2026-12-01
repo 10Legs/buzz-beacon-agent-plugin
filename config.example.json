@@ -1,7 +1,7 @@
 {
   "listen_host": "127.0.0.1",
   "listen_port": 8795,
-  "base_dir": "~/buzz-agent-host",
+  "base_dir": "~/buzz-beacon-agent-plugin",
   "relay_url": "wss://your-relay.example",
   "owners": ["PASTE-YOUR-64-CHARACTER-HEX-PUBLIC-KEY-HERE"],
   "folder_roots": ["~/projects"],
@@ -17,6 +17,6 @@
   "npx_bin": "npx",
   "claude_adapter_package": "@agentclientprotocol/claude-agent-acp",
   "codex_adapter_package": "@zed-industries/codex-acp",
-  "profile_publisher": ["node", "/path/to/buzz-agent-host/tools/publish_profile.mjs"],
+  "profile_publisher": ["node", "/path/to/buzz-beacon-agent-plugin/tools/publish_profile.mjs"],
   "agent_idle_timeout_secs": 300
 }

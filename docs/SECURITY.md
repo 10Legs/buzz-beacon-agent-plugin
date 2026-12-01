@@ -1,6 +1,6 @@
 # Security model
 
-buzz-agent-host starts processes on your server because a request told it to. Read this before you expose it.
+buzz-beacon-agent-plugin starts processes on your server because a request told it to. Read this before you expose it.
 
 ## What it protects, and how
 
@@ -18,7 +18,7 @@ buzz-agent-host starts processes on your server because a request told it to. Re
 
 - **A stolen token plus a stolen owner key.** Either alone is not enough, together they are.
 - **A malicious or compromised agent you create.** An agent runs with the same Unix user as the service and can do whatever that user can. Run the service as a dedicated, low-privilege user if that matters to you.
-- **Who can read the audit log and state files.** Anyone who can read `~/buzz-agent-host` as that user can read the secrets in it. Use filesystem permissions and disk encryption as you would for any server.
+- **Who can read the audit log and state files.** Anyone who can read `~/buzz-beacon-agent-plugin` as that user can read the secrets in it. Use filesystem permissions and disk encryption as you would for any server.
 - **The harnesses themselves.** Installing, updating and signing in OpenCode, Codex and Claude Code is outside this project, and so is what those tools may do.
 - **Exposure to the open internet.** There is no rate limiting beyond the request size limit. Keep it on a private network (for example Tailscale) or behind a reverse proxy you control.
 

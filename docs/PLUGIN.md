@@ -40,8 +40,8 @@ Options:
 1. In Buzz Desktop open **Settings → Plugins → Manage plugins → Add**.
 2. Click **Browse** and pick the `plugin/dist/agent-host` folder. Use Browse (see Desktop quirks below).
 3. The review screen lists one network origin, the `--origin` you built with. Check it, then install.
-4. Open the Settings card **Self-hosted agents** (or *your label* agents). Paste the token from the service's `token` file (`~/buzz-agent-host/token` with the default `base_dir`), then press **Save** and **Test connection**.
-   - "Connected: token accepted. buzz-agent-host 0.1.0, relay wss://…" means it worked.
+4. Open the Settings card **Self-hosted agents** (or *your label* agents). Paste the token from the service's `token` file (`~/buzz-beacon-agent-plugin/token` with the default `base_dir`), then press **Save** and **Test connection**.
+   - "Connected: token accepted. buzz-beacon-agent-plugin 0.1.0, relay wss://…" means it worked.
    - "Failed: … HTTP 401" means the token is wrong.
    - "Can't reach the agent host at …" means the address isn't reachable from this computer. Check the proxy, or check that Tailscale is connected.
 5. Create an agent: **Agents → New agent**, choose the harness named after your label, fill in the form, and create it. See [Using it](../README.md#using-it).

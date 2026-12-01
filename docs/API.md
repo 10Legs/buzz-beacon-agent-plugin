@@ -27,7 +27,7 @@ No token. Returns `{"ok": true}`. For monitoring only.
 Returns what a client needs to fill in its form, and proves the token works.
 
 ```json
-{"name": "buzz-agent-host", "version": "0.1.0", "relay_url": "wss://relay.example",
+{"name": "buzz-beacon-agent-plugin", "version": "0.1.0", "relay_url": "wss://relay.example",
  "harnesses": ["opencode", "codex", "claude"],
  "folder_roots": ["/home/you/projects"], "new_folder_root": "/home/you/projects",
  "new_folder_template": "/home/you/projects/<name>"}
@@ -85,7 +85,7 @@ Stops the agent, removes its key, launcher, prompt, environment file, state and 
 
 ## Files the service writes
 
-Under `base_dir` (default `~/buzz-agent-host`), all folders mode 700 and all secret files mode 600:
+Under `base_dir` (default `~/buzz-beacon-agent-plugin`), all folders mode 700 and all secret files mode 600:
 
 ```
 token                      the bearer token

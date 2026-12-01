@@ -1,4 +1,4 @@
-# AGENTS.md: build, deploy and explain buzz-agent-host
+# AGENTS.md: build, deploy and explain buzz-beacon-agent-plugin
 
 You are an AI agent. A person pointed you at this repository and asked you to **build and deploy it**, then **tell them how to use it**. This file is your complete brief. Read it first, then [README.md](README.md) for background.
 
@@ -13,9 +13,9 @@ A small Python service (`server/agent_host.py`) that lets a person create [Buzz]
    - their **public key** (an `npub1...` or 64 hex characters; convert with `python3 tools/npub_to_hex.py <npub>`),
    - the **HTTPS address** where the service will be reachable (see step 5), or whether they want you to set one up with Tailscale Serve or a reverse proxy that already exists,
    - which **harnesses** they want (OpenCode, Codex, Claude Code), and that each is already installed and signed in on this machine.
-2. **Never print, log, or put into a message the contents of the token file** (`~/buzz-agent-host/token`) **or any agent key.** Tell the person where the token is and let them read it.
+2. **Never print, log, or put into a message the contents of the token file** (`~/buzz-beacon-agent-plugin/token`) **or any agent key.** Tell the person where the token is and let them read it.
 3. **Do not expose the service on the open internet.** It starts processes on this machine. Keep it on `127.0.0.1` behind private-network HTTPS unless the person explicitly decides otherwise.
-4. Do not edit anything outside `~/buzz-agent-host`, the user's systemd unit folder, and the one HTTPS front-end entry for this service.
+4. Do not edit anything outside `~/buzz-beacon-agent-plugin`, the user's systemd unit folder, and the one HTTPS front-end entry for this service.
 5. If a check below fails, **stop and report the exact output**. Do not work around it, and do not weaken a check to make it pass.
 
 ## Steps
@@ -35,8 +35,8 @@ command -v opencode npx                # at least the harness the person chose; 
 ### 2. Configure
 
 ```sh
-git clone https://github.com/10Legs/buzz-agent-host.git ~/buzz-agent-host     # skip if you are already in a checkout
-cd ~/buzz-agent-host
+git clone https://github.com/10Legs/buzz-beacon-agent-plugin.git ~/buzz-beacon-agent-plugin     # skip if you are already in a checkout
+cd ~/buzz-beacon-agent-plugin
 cp config.example.json config.json
 ```
 
@@ -67,7 +67,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now agent-host.service
 systemctl --user is-active agent-host.service                                  # active
 curl -s http://127.0.0.1:8795/health                                           # {"ok": true}
-curl -s -H "Authorization: Bearer $(cat ~/buzz-agent-host/token)" \
+curl -s -H "Authorization: Bearer $(cat ~/buzz-beacon-agent-plugin/token)" \
      http://127.0.0.1:8795/info | python3 -m json.tool                         # shows relay_url, harnesses, folder_roots
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8795/info            # 401 without the token
 ```
@@ -104,11 +104,11 @@ You can exercise the whole lifecycle with the test suite (step 3). You cannot cr
 
 Give them exactly this, filled in:
 
-1. **What is running:** the service `agent-host.service` on this machine, listening on `127.0.0.1:8795`, reachable at `https://<address>`. Its data is in `~/buzz-agent-host`; the activity log is `~/buzz-agent-host/audit.log`; the token is the file `~/buzz-agent-host/token` (tell them to `cat` it themselves, you did not print it).
+1. **What is running:** the service `agent-host.service` on this machine, listening on `127.0.0.1:8795`, reachable at `https://<address>`. Its data is in `~/buzz-beacon-agent-plugin`; the activity log is `~/buzz-beacon-agent-plugin/audit.log`; the token is the file `~/buzz-beacon-agent-plugin/token` (tell them to `cat` it themselves, you did not print it).
 2. **Install the plugin** (Settings, Plugins, add the folder you built), approve the one network address it asks for, open its Settings card, paste the token, press **Test connection**. Expect "Connected".
 3. **Create an agent:** New agent, choose the hosted type this plugin adds, fill in the form, **Create**. It should be online within about a minute. Then **add it to a channel and mention it**: a new agent has no channels and idles until it has one.
 4. **Edit or delete** from the app. Delete stops the agent and removes its key; **its folder is kept**.
-5. **Where to look if it fails:** `journalctl --user -u agent-host` and `~/buzz-agent-host/audit.log`; see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+5. **Where to look if it fails:** `journalctl --user -u agent-host` and `~/buzz-beacon-agent-plugin/audit.log`; see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 6. **What is not covered:** installing or logging in the harnesses, and putting agents in channels; those are theirs.
 
 ## Things you must not do

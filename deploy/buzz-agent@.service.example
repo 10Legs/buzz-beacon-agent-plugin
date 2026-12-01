@@ -1,13 +1,13 @@
 # One template unit runs every agent. Copy to ~/.config/systemd/user/buzz-agent@.service, adjust ExecStart,
 # then: systemctl --user daemon-reload
-# buzz-agent-host writes ~/buzz-agent-host/agents/<name>.env and a per-agent drop-in (WorkingDirectory).
+# buzz-beacon-agent-plugin writes ~/buzz-beacon-agent-plugin/agents/<name>.env and a per-agent drop-in (WorkingDirectory).
 [Unit]
 Description=Buzz agent runner (%i)
 After=network-online.target
 
 [Service]
 # Path to the buzz-acp binary from the Buzz release (https://github.com/block/buzz).
-EnvironmentFile=%h/buzz-agent-host/agents/%i.env
+EnvironmentFile=%h/buzz-beacon-agent-plugin/agents/%i.env
 ExecStart=%h/bin/buzz-acp
 Restart=on-failure
 RestartSec=5
