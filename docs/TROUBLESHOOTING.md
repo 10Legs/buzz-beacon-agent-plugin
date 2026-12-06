@@ -20,6 +20,14 @@ journalctl --user -u buzz-agent@<name> --since "1 hour ago"
 | "Test connection" says the token was rejected (401) | Paste the whole token file's contents, with no spaces. The token is created by `--init` in `~/buzz-beacon-agent-plugin/token`. If you ran `--init` again it kept the old one. |
 | Create fails with "owner not allowed to create agents here" (403) | The key signing in the desktop app is not in `owners` in `config.json`. Add its 64-character hex public key (`python3 tools/npub_to_hex.py npub1...`) and restart `agent-host`. |
 | Create fails with "auth signature does not verify" (403) | The signature does not match this agent's key. Usually a stale create attempt: delete the half-created agent in the app and try again. |
+| Plugin says "<host> is not set up for wss://... It accepts: ..." | The host has `allow_any_relay: false` and that community is not its `relay_url` or in `extra_relays`. Add it to `extra_relays` (or set `allow_any_relay` to `true`) in `config.json` and restart `agent-host`. |
+| Create fails with "... is not accepted by this host" (403) | Same rule, from the service (an old plugin build skips the plugin-side message). |
+| Create fails with "... is blocked on this host" (403) | The relay is in the deny file (`<base_dir>/relays.deny` by default). Remove the line; it is read on every request. |
+| Create fails with "... does not resolve" or "... resolves to a local address" (400) | The relay name must resolve from the server, and not to loopback or link-local addresses. Check the address, the server's DNS, `/etc/hosts`. |
+| Create fails with "relay_url must look like wss://host ..." (400) | Only `wss://host[:port]` is accepted: no IP address, path, credentials, `ws://` or local name. |
+| The agent connected to the wrong relay | `grep BUZZ_RELAY_URL <base_dir>/agents/<name>.env`. The relay is fixed when the agent is created; delete and recreate it in the right community. |
+| "This agent host is an older version that only serves ..." | The service is 0.1.x. Upgrade it (README, Upgrading). |
+| The Settings card does not say where the agent runs | The service is older than 0.2 or `host_name` is unset; set `host_name` in `config.json`. |
 | Create fails with "folder must be inside ..." (403) | The existing folder you picked is outside `folder_roots`, or a symlink leads outside. Add the parent folder to `folder_roots` or pick another. |
 | "folder is already another agent's working directory" (409) | Each agent needs its own folder. Pick a new one. |
 | "an agent with that name already exists" (409) | Pick another name, or delete the old agent first. |

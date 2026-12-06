@@ -10,13 +10,15 @@ agent's private key ever touching their laptop.
   GET    /agent/<pubkey>                              -> config     (secret env values are never returned)
   PUT    /agent/<pubkey>   {fields}                   -> {ok}       edit; restarts the agent if it is running
   DELETE /agent/<pubkey>                              -> {ok}       stops it and deletes its key; the folder is kept
-  GET    /info                                        -> {version, relay_url, harnesses, folder_roots, ...}  (token needed)
+  GET    /info                                        -> {version, host_name, relay_url, allow_any_relay, accepted_relays, ...}  (token needed)
+  GET    /relays                                      -> relays this host uses or accepts, with NIP-11 names (informational)
   GET    /health                                      -> {ok: true}  (no token; for monitoring)
 
 Security model, in short (full version in docs/SECURITY.md):
   * every request except /health needs "Authorization: Bearer <token>";
   * /activate also needs the owner's own signature (a NIP-OA auth tag), checked against an allowlist;
   * names, paths and env var names are validated; nothing user-supplied reaches a shell;
+  * the relay an agent registers on is chosen once at /provision (relay_url), validated, and never changed;
   * secrets are written mode 600 and never logged or returned.
 
 Run:  agent_host.py --config config.json [--init]
@@ -24,18 +26,21 @@ Run:  agent_host.py --config config.json [--init]
 import argparse
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
 import secrets as pysecrets
 import shutil
+import socket
 import subprocess
 import sys
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HARNESSES = ("opencode", "codex", "claude")
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
@@ -49,8 +54,9 @@ MAX_BODY = 256 * 1024
 
 CREATE_FIELDS = {"name", "display_name", "description", "avatar_url", "system_prompt", "harness", "model",
                  "provider", "effort_level", "respond_to", "respond_to_allowlist", "session_policy",
-                 "parallelism", "name_pool", "env_vars", "folder", "owner"}
-EDIT_FIELDS = (CREATE_FIELDS - {"name", "harness", "folder", "owner"}) | {
+                 "parallelism", "name_pool", "env_vars", "folder", "owner", "relay_url"}
+# relay_url is fixed at creation: it is not editable.
+EDIT_FIELDS = (CREATE_FIELDS - {"name", "harness", "folder", "owner", "relay_url"}) | {
     "agent_command", "agent_args", "auto_restart_on_config_change"}
 
 DEFAULT_CONFIG = {
@@ -60,6 +66,13 @@ DEFAULT_CONFIG = {
     # secrets/ (agent keys), audit.log, token.
     "base_dir": "~/buzz-beacon-agent-plugin",
     "relay_url": "wss://your-relay.example",
+    # Where the agents RUN, shown to people in the plugin (e.g. "castitat"). Default: this machine's host name.
+    "host_name": None,
+    # false: only relay_url and extra_relays may be used. true: any valid public wss:// relay, except the deny list.
+    "allow_any_relay": False,
+    "extra_relays": [],
+    # One wss:// URL per line, '#' comments. Default: <base_dir>/relays.deny
+    "relay_deny_file": None,
     # 64-char hex public keys allowed to create agents. Your own key, from the Buzz app.
     "owners": [],
     # Existing folders an agent may be pointed at must resolve inside one of these.
@@ -106,7 +119,11 @@ class Cfg:
         self.state = self.agents / ".state"
         self.audit_path = self.base / "audit.log"
         self.token_file = Path(os.path.expanduser(c.get("token_file") or str(self.base / "token")))
-        self.relay_url = c["relay_url"]
+        self.relay_url = norm_relay_cfg(c["relay_url"], "relay_url")
+        self.host_name = (c.get("host_name") or socket.gethostname().split(".")[0]).strip()
+        self.allow_any_relay = bool(c["allow_any_relay"])
+        self.extra_relays = sorted({norm_relay_cfg(r, "extra_relays") for r in c["extra_relays"]} - {self.relay_url})
+        self.deny_file = Path(os.path.expanduser(c.get("relay_deny_file") or str(self.base / "relays.deny")))
         self.owners = {o.lower() for o in c["owners"]}
         self.roots = [Path(os.path.expanduser(p)).resolve() for p in c["folder_roots"]]
         self.new_folder_root = Path(os.path.expanduser(c["new_folder_root"])).resolve()
@@ -132,6 +149,134 @@ class Cfg:
 
 
 CFG = None  # set in main() / by tests
+
+
+RELAY_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+RELAY_RE = re.compile(rf"^wss://((?:{RELAY_LABEL}\.)*{RELAY_LABEL})(?::([0-9]{{1,5}}))?$")
+
+
+def norm_relay(url):
+    """wss://host[:port] only: lowercase, no trailing slash, no path/query/userinfo/whitespace. Else ApiError 400."""
+    if not isinstance(url, str):
+        raise ApiError(400, "relay_url must be a string")
+    if re.search(r"\s", url) or len(url) > 300:
+        raise ApiError(400, "relay_url must not contain spaces or line breaks")
+    u = url.lower().rstrip("/")
+    m = RELAY_RE.fullmatch(u)
+    if not m or (m.group(2) and not 1 <= int(m.group(2)) <= 65535):
+        raise ApiError(400, "relay_url must look like wss://host or wss://host:port (no path, query or credentials)")
+    return u
+
+
+def norm_relay_cfg(url, key):
+    try:
+        return norm_relay(url)
+    except ApiError as e:
+        raise SystemExit(f"config: {key} {url!r}: {e.msg}")
+
+
+def relay_host(u):
+    return u[len("wss://"):].split(":")[0]
+
+
+def resolve_host(host):
+    """IP addresses a name resolves to. Replaced in tests; raises socket.gaierror if it does not resolve."""
+    return [sa[0] for _f, _t, _p, _c, sa in socket.getaddrinfo(host, None)]
+
+
+def check_relay_host(u):
+    """A relay must be a public host NAME: never an IP, a local name, or a name that points back at this machine/LAN."""
+    host = relay_host(u)
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".lan")):
+        raise ApiError(400, "relay_url must be a public community address, not a local name")
+    try:
+        ipaddress.ip_address(host)
+        raise ApiError(400, "relay_url must be a community host name, not an IP address")
+    except ValueError:
+        pass
+    if re.fullmatch(r"[0-9.x]+", host):  # 2130706433, 0x7f.1 and friends: an IP in disguise
+        raise ApiError(400, "relay_url must be a community host name, not an IP address")
+    try:
+        addrs = resolve_host(host)
+    except (socket.gaierror, UnicodeError):
+        raise ApiError(400, f"{host} does not resolve; check the community address")
+    for a in addrs:
+        ip = ipaddress.ip_address(a.split("%")[0])
+        if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            raise ApiError(400, "relay_url resolves to a local address; refused")
+
+
+def denied_relays():
+    out = set()
+    if CFG.deny_file.exists():
+        for line in CFG.deny_file.read_text().splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line:
+                try:
+                    out.add(norm_relay(line))
+                except ApiError:
+                    audit("bad_deny_line", line=line[:80])
+    return out
+
+
+def relay_of(cfg):
+    """The relay an agent registers on. Agents created before relay_url existed use the config default."""
+    return cfg.get("relay_url") or CFG.relay_url
+
+
+def relays_in_use():
+    out = set()
+    for f in CFG.state.glob("*.json"):
+        try:
+            out.add(relay_of(json.loads(f.read_text())["config"]))
+        except Exception:
+            pass
+    return out
+
+
+def check_relay(raw):
+    """Validate the relay asked for at provision time. Returns (normalised url, is_new_to_this_host)."""
+    r = norm_relay(raw)
+    if r in denied_relays():
+        raise ApiError(403, f"{r} is blocked on this host ({CFG.deny_file.name})")
+    if r == CFG.relay_url:
+        return r, False
+    if not CFG.allow_any_relay and r not in CFG.extra_relays:
+        raise ApiError(403, f"{r} is not accepted by this host; it serves " + ", ".join([CFG.relay_url] + CFG.extra_relays))
+    check_relay_host(r)
+    return r, r not in CFG.extra_relays and r not in relays_in_use()
+
+
+_NIP11 = {}
+
+
+def relay_name(url):
+    """Best-effort display name from NIP-11 (cached 10 minutes). Never raises."""
+    hit = _NIP11.get(url)
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    try:
+        name = fetch_nip11_name(url) or None
+    except Exception:
+        name = None
+    _NIP11[url] = (time.time(), name)
+    return name
+
+
+def fetch_nip11_name(url):
+    req = urllib.request.Request("https://" + url[len("wss://"):], headers={"Accept": "application/nostr+json"})
+    with urllib.request.urlopen(req, timeout=4) as r:
+        return json.loads(r.read(65536)).get("name")
+
+
+def accepted_relays():
+    return [CFG.relay_url] + CFG.extra_relays
+
+
+def relays_view():
+    urls = sorted(set(accepted_relays()) | relays_in_use(), key=lambda u: (u != CFG.relay_url, u))
+    return {"allow_any_relay": CFG.allow_any_relay,
+            "relays": [{"url": u, "name": relay_name(u), "default": u == CFG.relay_url} for u in urls]}
 
 
 def audit(event, **kw):
@@ -396,7 +541,7 @@ def launcher_text(name, harness, workdir, model):
 
 def render_env(name, st, key, cfg):
     """The agent's systemd EnvironmentFile. Always queue mode: one turn at a time per agent."""
-    L = [f"BUZZ_RELAY_URL={CFG.relay_url}", f"BUZZ_PRIVATE_KEY={key}",
+    L = [f"BUZZ_RELAY_URL={relay_of(cfg)}", f"BUZZ_PRIVATE_KEY={key}",
          f"BUZZ_ACP_AGENT_COMMAND={CFG.agents}/{name}-launch",
          "BUZZ_ACP_AGENT_ARGS=" + ("acp" if cfg["harness"] == "opencode" else ""),
          f"BUZZ_ACP_AGENT_OWNER={st.get('owner') or ''}",
@@ -465,6 +610,8 @@ def provision(body):
     gc_unactivated()
     cfg = validate_config(body, creating=True)
     name = cfg["name"]
+    relay, new_relay = check_relay(CFG.relay_url if body.get("relay_url") is None else body["relay_url"])
+    cfg["relay_url"] = relay  # stored with the agent: later config changes and edits never move it
     if (CFG.agents / f"{name}.env").exists() or (CFG.state / f"{name}.json").exists():
         raise ApiError(409, "an agent with that name already exists")
     workdir, is_new = resolve_folder(name, body.get("folder"))
@@ -482,7 +629,9 @@ def provision(body):
     write_file(CFG.secrets / f"{name}.pub", pub)
     save_state(st)
     write_agent_files(st, {**cfg, "env_vars": st["secret_env"]})
-    audit("provision", name=name, pubkey=pub, harness=cfg["harness"], env_names=st["env_names"])
+    if new_relay:
+        audit("new_relay", relay=relay, name=name)
+    audit("provision", name=name, pubkey=pub, harness=cfg["harness"], relay=relay, env_names=st["env_names"])
     return {"pubkey": pub, "name": name, "workdir": str(workdir)}
 
 
@@ -510,7 +659,7 @@ def publish_profile(st):
         return
     cfg, name = st["config"], st["name"]
     cmd = [str(x) for x in CFG.profile_publisher] + [
-        "--relay", CFG.relay_url, "--authtag-file", str(CFG.secrets / f"{name}.authtag"),
+        "--relay", relay_of(cfg), "--authtag-file", str(CFG.secrets / f"{name}.authtag"),
         "--name", cfg.get("display_name") or name, "--about", cfg.get("description", "")]
     if cfg.get("avatar_url"):
         cmd += ["--picture", cfg["avatar_url"]]
@@ -524,7 +673,9 @@ def publish_profile(st):
 
 def info():
     """What a client needs to fill in its form and to check that its token works. Needs the token."""
-    return {"name": "buzz-beacon-agent-plugin", "version": VERSION, "relay_url": CFG.relay_url, "harnesses": list(HARNESSES),
+    return {"name": "buzz-beacon-agent-plugin", "version": VERSION, "host_name": CFG.host_name,
+            "relay_url": CFG.relay_url, "allow_any_relay": CFG.allow_any_relay,
+            "accepted_relays": accepted_relays(), "harnesses": list(HARNESSES),
             "folder_roots": [str(r) for r in CFG.roots], "new_folder_root": str(CFG.new_folder_root),
             "new_folder_template": str(CFG.new_folder_root / "<name>")}
 
@@ -621,6 +772,8 @@ class Handler(BaseHTTPRequestHandler):
             m = re.match(r"^/agent/([0-9a-f]{64})$", path)
             if method == "GET" and path == "/info":
                 return self.send(200, info())
+            if method == "GET" and path == "/relays":
+                return self.send(200, relays_view())
             if method == "POST" and path == "/provision":
                 return self.send(200, provision(body))
             if method == "POST" and path == "/activate":

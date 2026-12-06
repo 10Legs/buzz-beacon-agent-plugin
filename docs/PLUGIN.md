@@ -22,6 +22,8 @@ You need Python 3 and the HTTPS address of your service from [Exposing the servi
 ```sh
 python3 scripts/build_plugin.py --origin https://agents.example.net:8443
 # built plugin/dist/agent-host for https://agents.example.net:8443 (label 'Self-hosted', id tenlegs.agent-host)
+python3 scripts/build_plugin.py --origin https://castitat.example.ts.net:8443
+# ... (label 'Castitat', ...)
 ```
 
 Options:
@@ -29,7 +31,7 @@ Options:
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `--origin` | (required) | The service's exact HTTPS origin: `https://host` or `https://host:port`, with no path and no trailing slash. |
-| `--label` | `Self-hosted` | The name of the agent type in the app ("New agent → Harness → *label*"). The Settings card is called "*label* agents". |
+| `--label` | from the origin, else `Self-hosted` | The name of the agent type in the app ("New agent → Harness → *label*"). The Settings card is called "*label* agents". Default: the origin's first host-name part, capitalised, when it looks like a machine name (`castitat.example.ts.net` gives `Castitat`); generic names (`agents`, `api`, `buzz`, ...), IP addresses and dotless names give `Self-hosted`. Where the agents really run is the service's `host_name`, which the Settings card shows. |
 | `--id` | `tenlegs.agent-host` | The plugin id. Change it only to install two builds side by side, for example one for each of two servers. |
 | `--out` | `plugin/dist/agent-host` | The output folder. |
 
@@ -41,7 +43,7 @@ Options:
 2. Click **Browse** and pick the `plugin/dist/agent-host` folder. Use Browse (see Desktop quirks below).
 3. The review screen lists one network origin, the `--origin` you built with. Check it, then install.
 4. Open the Settings card **Self-hosted agents** (or *your label* agents). Paste the token from the service's `token` file (`~/buzz-beacon-agent-plugin/token` with the default `base_dir`), then press **Save** and **Test connection**.
-   - "Connected: token accepted. buzz-beacon-agent-plugin 0.1.0, relay wss://…" means it worked.
+   - "Connected: token accepted. Runs on castitat (buzz-beacon-agent-plugin 0.2.0). Default community wss://…" means it worked. The card also shows "Agents run on: castitat".
    - "Failed: … HTTP 401" means the token is wrong.
    - "Can't reach the agent host at …" means the address isn't reachable from this computer. Check the proxy, or check that Tailscale is connected.
 5. Create an agent: **Agents → New agent**, choose the harness named after your label, fill in the form, and create it. See [Using it](../README.md#using-it).
@@ -60,18 +62,19 @@ If you change `--id`, Buzz treats it as a different plugin. Remove the old one, 
 
 The plugin calls `GET /info` (it needs the token) and uses:
 
-- `relay_url`: you can only create agents in the community on that relay. Creating one in any other community is refused with a message naming the right relay.
+- `host_name`: shown in the Settings card and the create form ("Runs on ..."). Where the agents run.
+- `relay_url`, `allow_any_relay`, `accepted_relays`: Desktop tells the plugin which community the agent is being created in; the plugin normalises it and sends it to `POST /provision` as `relay_url`, so the agent registers there. If the host reports `allow_any_relay: false` and the community is not in `accepted_relays`, the plugin stops before any request and says which communities the host accepts. A 0.1 service (no `allow_any_relay` in `/info`) can only serve its default community; the plugin says to upgrade it.
 - `harnesses`: the harness choices.
 - `new_folder_template` and `folder_roots`: the text for the folder options and their placeholder.
 - `name`, `version` and `relay_url`: shown by **Test connection**.
 
-An older service without `/info` (a 404) still works. The form then shows generic folder text and all three harnesses, it doesn't check the community, and **Test connection** checks the token with `GET /agent/000…0`. A 404 from that means the token was accepted.
+An older service without `/info` (a 404) still works. The form then shows generic folder text and all three harnesses, it sends `relay_url` and lets the service accept or refuse it, and **Test connection** checks the token with `GET /agent/000…0`. A 404 from that means the token was accepted.
 
 ## What the plugin does at each step
 
 | Desktop step | Service call |
 |--------------|-------------|
-| Create (provision) | `GET /info` (cached), then `POST /provision`. If the app retries a create that already succeeded, the plugin reuses the agent this device provisioned and doesn't fail on the 409. |
+| Create (provision) | `GET /info` (cached), then `POST /provision` with `relay_url` set to the community Desktop passes. If the app retries a create that already succeeded, the plugin reuses the agent this device provisioned and doesn't fail on the 409. |
 | Create (activate) | `POST /activate` with the owner-signed authorisation from the app. A 409 is accepted if the agent is already active and owned by the signer. |
 | Rename / new picture | `PUT /agent/<pubkey>` with `display_name` / `avatar_url`. The agent's name on the server never changes. |
 | Instructions | `GET` / `PUT /agent/<pubkey>` (`system_prompt`). |

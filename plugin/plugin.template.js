@@ -46,6 +46,7 @@ function slugOf(name) {
 }
 
 const normRelay = (u) => String(u || "").trim().replace(/\/+$/, "").toLowerCase();
+const RELAY_OK = /^wss:\/\/[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$/;
 
 export function apply(ctx) {
   const React = ctx.react;
@@ -77,7 +78,9 @@ export function apply(ctx) {
     return data;
   }
 
-  // GET /info: {version, relay_url, harnesses, folder_roots, new_folder_root, new_folder_template}.
+  // GET /info: {version, host_name, relay_url, allow_any_relay, accepted_relays, harnesses, folder_roots,
+  // new_folder_root, new_folder_template}. host_name is where the agents run; the community (relay) an agent
+  // registers on is the one Desktop is creating it in, sent as relay_url.
   // An older service without /info answers 404; then info() resolves to { legacy: true } and the plugin
   // falls back to generic folder text, all harnesses, and no community check.
   // Cached per token for the session; cleared when the token changes.
@@ -168,6 +171,7 @@ export function apply(ctx) {
     const newHint = i?.new_folder_template ? `Create new (${i.new_folder_template})` : "Create new";
     const rootsText = roots.length ? roots.join(", ") : "an allowed folder root";
     return h("div", { style: { display: "grid", gap: "var(--space-3, 12px)" } },
+      i?.host_name ? muted(`Runs on ${i.host_name}. The agent registers in the community you are creating it in.`) : null,
       !token() ? danger(`Paste the agent host token in ${SETTINGS_PATH} first.`) : null,
       error ? danger(`Can't load the host's settings: ${error}`) : null,
       label("Harness", select(c.harness, set("harness"), harnesses, disabled)),
@@ -196,6 +200,7 @@ export function apply(ctx) {
     const [value, setValue] = React.useState("");
     const [state, setState] = React.useState(token() ? "A token is saved on this device." : "No token saved.");
     const [busy, setBusy] = React.useState(false);
+    const hostName = useInfo().info?.host_name || "";
     const test = async () => {
       setBusy(true);
       try {
@@ -204,7 +209,7 @@ export function apply(ctx) {
           // Older service: no /info. A 404 for an agent that can't exist proves the token was accepted.
           try { await call("GET", "/agent/" + "0".repeat(64), undefined, 15000); setState("Connected (unexpected: zero agent exists)."); }
           catch (e) { if (e.status !== 404) throw e; setState("Connected: token accepted (older agent host without /info)."); }
-        } else setState(`Connected: token accepted. ${i.name || "Agent host"} ${i.version || ""}, relay ${i.relay_url || "?"}.`);
+        } else setState(`Connected: token accepted. Runs on ${i.host_name || "this host"} (${i.name || "agent host"} ${i.version || ""}). Default community ${i.relay_url || "?"}${i.allow_any_relay ? ", any other community allowed" : ""}.`);
       } catch (e) {
         setState(`Failed: ${e.message}`);
       } finally { setBusy(false); }
@@ -222,6 +227,7 @@ export function apply(ctx) {
       ui?.Button ? h(ui.Button, { onClick, disabled: busy, variant, size: "sm" }, labelText) : h("button", { onClick, disabled: busy }, labelText);
     return h("div", { className: "ui-card", style: { padding: "var(--space-panel-inset, 16px)", display: "grid", gap: "var(--space-2, 8px)" } },
       h("p", null, `Agent host: ${ORIGIN}`),
+      hostName ? h("p", null, `Agents run on: ${hostName}`) : null,
       muted("Paste the token from the host's token file (see the agent host README)."),
       label("Bearer token", text(value, setValue, { type: "password", placeholder: "Paste token", aria: "Bearer token" })),
       h("div", { style: { display: "flex", gap: "var(--space-2, 8px)" } },
@@ -236,17 +242,28 @@ export function apply(ctx) {
   ctx.agents.register({
     id: "agent-host",
     title: LABEL,
-    description: `Runs on your ${LABEL} agent host (Claude Code, Codex or OpenCode), owned by you.`,
+    description: `Runs on your ${LABEL} agent host (Claude Code, Codex or OpenCode), owned by you, in the community you pick.`,
     defaults: () => ({ config: { ...DEFAULTS } }),
     summary: () => LABEL,
     Create,
     remote: {
       async provision({ name, picture, community, config }) {
         const i = await info();
-        if (i.relay_url && normRelay(community) !== normRelay(i.relay_url))
-          throw new Error(`This agent host serves ${i.relay_url}. Create ${LABEL} agents in that community.`);
+        const relay = normRelay(community);
+        if (!RELAY_OK.test(relay))
+          throw new Error(`Can't create an agent here: the community address "${community}" isn't a wss:// relay.`);
+        if (i.legacy) {
+          // No /info (for example castitat-agentd): send relay_url anyway; the host accepts or refuses it with its own message.
+        } else if (i.allow_any_relay === undefined) {
+          // A 0.1 agent host: it serves one community and rejects relay_url.
+          if (i.relay_url && relay !== normRelay(i.relay_url))
+            throw new Error(`This agent host is an older version that only serves ${i.relay_url}. Upgrade it to create agents in other communities.`);
+        } else if (i.allow_any_relay === false && !(i.accepted_relays || [i.relay_url]).map(normRelay).includes(relay)) {
+          throw new Error(`${i.host_name || "This agent host"} is not set up for ${relay}. It accepts: ${(i.accepted_relays || [i.relay_url]).join(", ")}. Ask its owner to add this community (extra_relays, or allow_any_relay).`);
+        }
         const slug = slugOf(name);
         const body = serviceConfig(slug, String(name).trim(), picture, config);
+        if (i.legacy || i.allow_any_relay !== undefined) body.relay_url = relay; // where the agent registers; fixed at creation
         try {
           const r = await call("POST", "/provision", body);
           setPending(slug, r.pubkey);

@@ -12,7 +12,7 @@ Errors are always `{"error": "<plain-language message>"}` with a status code, so
 | --- | --- |
 | 400 | Something in the request is wrong (the message says what). |
 | 401 | Missing or wrong token. |
-| 403 | Not allowed: the signer is not an owner, the signature is wrong, or a folder is outside the allowed roots. |
+| 403 | Not allowed: the signer is not an owner, the signature is wrong, a folder is outside the allowed roots, or the relay is not accepted or is on the deny list. |
 | 404 | No such agent. |
 | 409 | Conflict: the name already exists, the folder is another agent's, or the agent is already activated. |
 | 413 | Request body over 256 KiB. |
@@ -27,10 +27,24 @@ No token. Returns `{"ok": true}`. For monitoring only.
 Returns what a client needs to fill in its form, and proves the token works.
 
 ```json
-{"name": "buzz-beacon-agent-plugin", "version": "0.1.0", "relay_url": "wss://relay.example",
+{"name": "buzz-beacon-agent-plugin", "version": "0.2.0", "host_name": "my-server",
+ "relay_url": "wss://relay.example", "allow_any_relay": false,
+ "accepted_relays": ["wss://relay.example", "wss://second.example"],
  "harnesses": ["opencode", "codex", "claude"],
  "folder_roots": ["/home/you/projects"], "new_folder_root": "/home/you/projects",
  "new_folder_template": "/home/you/projects/<name>"}
+```
+
+`host_name` is where the agents run (config `host_name`, default the machine's host name). `relay_url` is the default community. `accepted_relays` is the default plus `extra_relays`; when `allow_any_relay` is `true` any other safe relay is accepted too.
+
+## `GET /relays`
+
+Informational: the default relay, `extra_relays` and every relay an agent already uses, each with its NIP-11 name (`null` if unknown; looked up over HTTPS and cached ten minutes). It is not a gate.
+
+```json
+{"allow_any_relay": false,
+ "relays": [{"url": "wss://relay.example", "name": "My community", "default": true},
+            {"url": "wss://second.example", "name": null, "default": false}]}
 ```
 
 ## `POST /provision`
@@ -54,6 +68,7 @@ Body fields (all optional except `name` and `harness`):
 | `session_policy` | string | `channel` or `thread`. |
 | `parallelism` | integer | 1 to 32. |
 | `env_vars` | object | Extra environment for the agent, for example an API key. Names must match `[A-Z_][A-Z0-9_]*` and may not be `BUZZ_*`, `LD_*`, `DYLD_*`, `SYSTEMD_*`, `PATH`, `HOME`, `SHELL`, `USER` and a few more. Values: no newlines, up to 4096 characters. Maximum 64 variables. |
+| `relay_url` | string | The community the agent registers on: `wss://host` or `wss://host:port`. Default: the config `relay_url`. Lower-cased and stored without a trailing slash. Stored with the agent, written to its env file as `BUZZ_RELAY_URL`, used for its profile and `--relay`, and **cannot be changed later** (`PUT` refuses it). Rules and error cases: [SECURITY.md](SECURITY.md#relay-rules). |
 | `folder` | object | `{"mode": "new"}` (default) creates `<new_folder_root>/<name>`. `{"mode": "existing", "path": "/abs/path"}` uses a folder that already exists inside `folder_roots` and is not another agent's. |
 
 Refused with a clear message: `name_pool`, `provider`, `agent_command`, `agent_args`, and any unknown field.
@@ -89,7 +104,8 @@ Under `base_dir` (default `~/buzz-beacon-agent-plugin`), all folders mode 700 an
 
 ```
 token                      the bearer token
-audit.log                  one JSON line per action; variable NAMES only, never values
+audit.log                  one JSON line per action (including new_relay); variable NAMES only, never values
+relays.deny                optional, one wss:// URL per line: relays that are always refused
 agents/<name>.env          the agent's systemd EnvironmentFile (holds its key and secrets)
 agents/<name>-launch       the launcher script
 agents/prompts/<name>.md   the system prompt
