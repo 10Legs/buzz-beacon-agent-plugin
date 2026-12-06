@@ -6,6 +6,7 @@
   "owners": [],
   "owners_file": "~/buzz/secrets/agentd.owners",
   "host_name": "castitat",
+  "public_origin": "https://agents.example.com",
   "relay_url": "wss://castitat.example.ts.net",
   "allow_any_relay": true,
   "extra_relays": [],

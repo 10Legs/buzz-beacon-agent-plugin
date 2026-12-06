@@ -13,9 +13,11 @@ agent's private key ever touching their laptop.
   GET    /info                                        -> {version, host_name, relay_url, allow_any_relay, accepted_relays, ...}  (token needed)
   GET    /relays                                      -> relays this host uses or accepts, with NIP-11 names (informational)
   GET    /health                                      -> {ok: true}  (no token; for monitoring)
+  GET    /plugin/ , /plugin/agent-host.json, /plugin/manifest.json, /plugin/plugin.js
+                                                      -> the Desktop plugin for THIS server (no token; only when public_origin is set)
 
 Security model, in short (full version in docs/SECURITY.md):
-  * every request except /health needs "Authorization: Bearer <token>";
+  * every request except /health and the public /plugin/ files needs "Authorization: Bearer <token>";
   * /activate also needs the owner's own signature (a NIP-OA auth tag), checked against an allowlist;
   * names, paths and env var names are validated; nothing user-supplied reaches a shell;
   * the relay an agent registers on is chosen once at /provision (relay_url), validated, and never changed;
@@ -26,6 +28,7 @@ Run:  agent_host.py --config config.json [--init]
 import argparse
 import hashlib
 import hmac
+import html
 import ipaddress
 import json
 import os
@@ -36,9 +39,14 @@ import socket
 import subprocess
 import sys
 import time
+import threading
 import urllib.request
+from urllib.parse import quote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import plugin_build  # noqa: E402
 
 VERSION = "0.2.0"
 HARNESSES = ("opencode", "codex", "claude")
@@ -68,6 +76,12 @@ DEFAULT_CONFIG = {
     "relay_url": "wss://your-relay.example",
     # Where the agents RUN, shown to people in the plugin (e.g. "castitat"). Default: this machine's host name.
     "host_name": None,
+    # The HTTPS origin people reach this service at (https://host[:port], no path). When set, the service serves its
+    # own Buzz Desktop plugin, built for that origin, at <public_origin>/plugin/ (no token needed; nothing secret in it).
+    # Unset: those routes answer 404.
+    "public_origin": None,
+    # Name of the agent type in Desktop for the served plugin. Default: host_name.
+    "plugin_label": None,
     # false: only relay_url and extra_relays may be used. true: any valid public wss:// relay, except the deny list.
     "allow_any_relay": False,
     "extra_relays": [],
@@ -136,6 +150,15 @@ class Cfg:
         self.token_file = Path(os.path.expanduser(c.get("token_file") or str(self.base / "token")))
         self.relay_url = norm_relay_cfg(c["relay_url"], "relay_url")
         self.host_name = (c.get("host_name") or socket.gethostname().split(".")[0]).strip()
+        self.public_origin = None
+        if c.get("public_origin"):
+            try:
+                self.public_origin = plugin_build.check_origin(c["public_origin"])
+            except ValueError:
+                raise SystemExit("config: public_origin must be https://host[:port] with no path or trailing slash")
+        self.plugin_label = (c.get("plugin_label") or "").strip() or None
+        if self.plugin_label and not plugin_build.LABEL_RE.fullmatch(self.plugin_label):
+            raise SystemExit("config: plugin_label must be 1-40 characters: letters, digits, space, . _ -")
         self.allow_any_relay = bool(c["allow_any_relay"])
         self._extra_cfg = sorted({norm_relay_cfg(r, "extra_relays") for r in c["extra_relays"]} - {self.relay_url})
         self.extra_relays_file = Path(os.path.expanduser(c["extra_relays_file"])) if c.get("extra_relays_file") else None
@@ -796,6 +819,64 @@ def delete(pub):
 
 
 # ------------------------------------------------------------------ http
+ARTIFACT_PATH = "/plugin/agent-host.json"
+
+
+class RateLimit:
+    """Sliding window per client address; the public /plugin/ routes only."""
+
+    def __init__(self, n=60, secs=60):
+        self.n, self.secs, self.hits, self.lock = n, secs, {}, threading.Lock()
+
+    def allow(self, who):
+        now = time.monotonic()
+        with self.lock:
+            if len(self.hits) > 1000:
+                self.hits = {k: v for k, v in self.hits.items() if v and now - v[-1] < self.secs}
+            h = [t for t in self.hits.get(who, []) if now - t < self.secs]
+            ok = len(h) < self.n
+            if ok:
+                h.append(now)
+            self.hits[who] = h
+            return ok
+
+
+PLUGIN_LIMIT = RateLimit()
+
+
+def plugin_page(b):
+    """The /plugin/ web page. Every value is escaped; nothing on it is secret."""
+    e = html.escape
+    base = b["origin"]
+    url = base + ARTIFACT_PATH
+    link = "buzz://plugin-install/?url=" + quote(url, safe="") + "&sha256=" + b["sha256"] + "&id=" + quote(b["id"], safe="")
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{e(b["label"])} agents: Buzz plugin</title>
+<style>body{{font:16px/1.5 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem}}code{{background:#eee;padding:.1em .3em;word-break:break-all}}</style>
+</head><body>
+<h1>{e(b["label"])} agents</h1>
+<p>A Buzz Desktop plugin. It adds an agent type, <b>{e(b["label"])}</b>, whose agents run on this server instead of on your laptop.
+The plugin talks only to <code>{e(base)}</code>, and you need the access token from whoever runs this server (it is not on this page).</p>
+<h2>Install</h2>
+<ol>
+<li>Open this link on a computer with Buzz Desktop: <a href="{e(link)}">Install the plugin in Buzz</a>. Buzz shows what the plugin may do (call {e(base)}) and asks you to approve.</li>
+<li>If the link does not open Buzz, use Buzz's plugin settings to install from a URL, with the values below.</li>
+<li>In Buzz open Settings, find <b>{e(b["label"])} agents</b> and paste the access token you were given.</li>
+<li>Create an agent: New agent, Harness, <b>{e(b["label"])}</b>.</li>
+</ol>
+<h2>Values</h2>
+<ul>
+<li>URL: <code>{e(url)}</code></li>
+<li>SHA-256: <code>{e(b["sha256"])}</code></li>
+<li>Plugin id: <code>{e(b["id"])}</code></li>
+</ul>
+<p>The hash changes whenever the plugin changes; Buzz installs the file only if it matches. Read the code first if you like:
+<a href="{e(base)}/plugin/plugin.js">plugin.js</a>, <a href="{e(base)}/plugin/manifest.json">manifest.json</a>.</p>
+</body></html>
+"""
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "buzz-beacon-agent-plugin"
 
@@ -810,6 +891,34 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def send_raw(self, code, data, ctype):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def serve_plugin(self, path):
+        """Public, read-only, no secrets: the plugin built for public_origin. Never reads the token or any state."""
+        if not PLUGIN_LIMIT.allow(self.client_address[0]):
+            return self.send(429, {"error": "too many requests, try again in a minute"})
+        if not CFG.public_origin:
+            return self.send(404, {"error": "this server does not publish its plugin: set public_origin in the config "
+                                            "(or build one with scripts/build_plugin.py)"})
+        b = plugin_build.build(CFG.public_origin, CFG.plugin_label or CFG.host_name)
+        if path in ("/plugin", "/plugin/"):
+            return self.send_raw(200, plugin_page(b).encode(), "text/html; charset=utf-8")
+        if path == ARTIFACT_PATH:
+            return self.send_raw(200, b["artifact"], "application/json")
+        if path == "/plugin/manifest.json":
+            return self.send_raw(200, b["manifest"], "application/json")
+        if path == "/plugin/plugin.js":
+            return self.send_raw(200, b["plugin_js"], "text/javascript; charset=utf-8")
+        return self.send(404, {"error": "not found"})
+
     def authed(self):
         want = CFG.token_file.read_text().strip() if CFG.token_file.exists() else ""
         got = self.headers.get("Authorization", "")
@@ -820,6 +929,8 @@ class Handler(BaseHTTPRequestHandler):
             path = self.path.split("?")[0]
             if method == "GET" and path == "/health":
                 return self.send(200, {"ok": True})
+            if method == "GET" and (path == "/plugin" or path.startswith("/plugin/")):
+                return self.serve_plugin(path)
             if not self.authed():
                 raise ApiError(401, "bad or missing bearer token")
             body = {}
