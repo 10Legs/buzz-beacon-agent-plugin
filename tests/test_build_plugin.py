@@ -30,7 +30,7 @@ class BuildPluginTest(unittest.TestCase):
         self.assertIn('const LABEL = "Self-hosted";', js)
 
     def test_default_label_comes_from_the_origin_host_name(self):
-        for origin, want in (("https://castitat.tail234f4a.ts.net:10448", "Castitat"), ("https://Labbox.example.net", "Labbox"),
+        for origin, want in (("https://castitat.example.ts.net:10448", "Castitat"), ("https://Labbox.example.net", "Labbox"),
                              ("https://agents.example.net:8443", "Self-hosted"), ("https://192.0.2.7:8443", "Self-hosted"),
                              ("https://localhost:8443", "Self-hosted")):
             with self.subTest(origin=origin):
