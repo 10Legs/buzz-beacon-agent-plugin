@@ -116,4 +116,23 @@ mod.apply({
 assert.equal((await type2.remote.provision({ name: "Legacy Bot", community: "wss://anything.example", config: {} })).pubkey, PK);
 assert.equal(agents[PK].config.relay_url, "wss://anything.example");
 
+// Connect: start, then poll until the token arrives. No bearer token is sent (the person has none yet).
+{
+  const seen = [];
+  const answers = [{ status: 200, body: JSON.stringify({ id: "i".repeat(22), code: "ABC-234", word: "maple", expires_in: 600, bot: { name: "Enroller", npub: "npub1x" } }) },
+    { status: 200, body: JSON.stringify({ status: "waiting", expires_in: 590 }) },
+    { status: 200, body: JSON.stringify({ status: "connected", word: "maple", token: "bu1_abc" }) },
+    { status: 404, body: JSON.stringify({ error: "unknown or forgotten code: press Connect again" }) }];
+  const flow = mod.connectFlow(async (r) => { seen.push(r); return answers.shift(); }, "https://agents.example.net:8443");
+  const st = await flow.start();
+  assert.equal(st.code, "ABC-234");
+  assert.equal((await flow.poll(st.id)).status, "waiting");
+  assert.equal((await flow.poll(st.id)).token, "bu1_abc");
+  await assert.rejects(flow.poll(st.id), (e) => e.status === 404 && /press Connect again/.test(e.message));
+  assert.equal(seen[0].url, "https://agents.example.net:8443/enroll/start");
+  assert.equal(seen[0].method, "POST");
+  assert.equal(seen[1].url, `https://agents.example.net:8443/enroll/${"i".repeat(22)}`);
+  assert.ok(seen.every((r) => !("Authorization" in r.headers)), "Connect sends no token");
+  await assert.rejects(mod.connectFlow(async () => { throw new Error("offline"); }, "https://h.example").start(), /Can't reach the agent host at https:\/\/h.example \(offline\)/);
+}
 console.log("plugin smoke: ok");

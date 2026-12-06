@@ -22,6 +22,7 @@ It has two parts:
 - [Install the service](#install-the-service)
 - [Configuration](#configuration)
 - [Exposing the service over HTTPS](#exposing-the-service-over-https)
+- [Personal tokens: Connect](#personal-tokens-connect)
 - [Build and install the plugin in Desktop](#build-and-install-the-plugin-in-desktop)
 - [Create, edit and delete an agent](#create-edit-and-delete-an-agent)
 - [Walkthrough: run on host A, register on community B](#walkthrough-run-on-host-a-register-on-community-b)
@@ -247,7 +248,7 @@ Do not expose the service on the open internet unless you have thought about it.
 
 ## Get the plugin from the server
 
-The simplest way to get the plugin: ask whoever runs the server for its address, and open `<public_origin>/plugin/` in a browser (for example `https://agents.example.com/plugin/`). The page says what the plugin is, which address it will call, and has an install link for Buzz Desktop. Then paste the access token you were given. Nothing on that page is secret, and it never contains the token.
+The simplest way to get the plugin: ask whoever runs the server for its address, and open `<public_origin>/plugin/` in a browser (for example `https://agents.example.com/plugin/`). The page says what the plugin is, which address it will call, and has an install link for Buzz Desktop. Then press **Connect** in the plugin's Settings card (or paste a token if you were given one). Nothing on that page is secret, and it never contains a token.
 
 The person running the server turns this on by setting `public_origin` in `config.json` to the HTTPS address the service is reachable at.
 
@@ -258,12 +259,16 @@ flowchart LR
     C --> D[Install link opens Buzz Desktop]
     D --> E[Buzz fetches agent-host.json and checks its SHA-256]
     E --> F[You approve the one network origin]
-    F --> G[Paste the token in the plugin's Settings card]
+    F --> G[Press Connect in the plugin's Settings card]
 ```
 
 Buzz Desktop installs a plugin from a URL as one JSON file, pinned by its SHA-256 and plugin id; the service builds that file from the same templates and code as `scripts/build_plugin.py` (`server/plugin_build.py`), so the two give identical `manifest.json` and `plugin.js`. The public routes are read-only and rate limited: `/plugin/`, `/plugin/agent-host.json`, `/plugin/manifest.json`, `/plugin/plugin.js`. The hash changes whenever the plugin or its settings change, so use the link from the page.
 
-If you would rather build it yourself, or the server does not publish it:
+## Personal tokens: Connect
+
+Instead of one shared token, each person can get **their own token** without copying anything: in the plugin's Settings card they press **Connect**, it shows a short code, they send that code in a Buzz direct message to the host's bot, and the plugin receives a personal token by itself. Buzz signs every message, so the bot knows who is asking. The admin keeps a guest list (`--add-user`, `--list-users`, `--revoke-user`), or approves newcomers by replying to the bot. A person with a personal token sees and edits only their own agents. There is no background process: the bot's inbox is read only while someone is connecting. Setup and details: [docs/ENROLLMENT.md](docs/ENROLLMENT.md).
+
+If you would rather build the plugin yourself, or the server does not publish it:
 
 ## Build and install the plugin in Desktop
 
@@ -351,7 +356,7 @@ Differences that remain: the daemon derives public keys with `bin/pubkey_hex` an
 
 In short (details and the threat model are in [docs/SECURITY.md](docs/SECURITY.md)):
 
-- **Two locks to create an agent:** the bearer token, and an owner signature. The signature is a NIP-OA authorisation made by your own key in the app, over the new agent's public key. The service verifies it and checks that the signer is in `owners`. The tag does not name a relay, so `owners` is host-wide; membership of a community is enforced by that community's relay.
+- **Two locks to create an agent:** a token (the shared admin token, or a personal token from Connect), and an owner signature. The signature is a NIP-OA authorisation made by your own key in the app, over the new agent's public key. The service verifies it and checks that the signer is in `owners`. The tag does not name a relay, so `owners` is host-wide; membership of a community is enforced by that community's relay.
 - **Agent keys are made on the server.** The desktop app never sees an agent's private key.
 - **Secrets** you add to an agent (API keys and the like) travel only over the HTTPS call, are stored in a mode-600 file, are never returned by the API, and are never logged. Only variable *names* appear in the audit log.
 - **Folders:** an agent can only be pointed at a folder inside `folder_roots`, and never at another agent's folder.

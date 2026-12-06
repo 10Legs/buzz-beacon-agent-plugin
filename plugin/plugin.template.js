@@ -48,6 +48,29 @@ function slugOf(name) {
 const normRelay = (u) => String(u || "").trim().replace(/\/+$/, "").toLowerCase();
 const RELAY_OK = /^wss:\/\/[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$/;
 
+// Connect: get a personal token without anyone copying a secret. The host gives a one-time code, the person sends it in a
+// direct message to the host's bot inside Buzz (Buzz signs that message, which proves who they are), and polling
+// receives the token once. No token is needed for these two calls. Exported on its own so tests can drive it.
+export function connectFlow(request, origin) {
+  async function go(method, path) {
+    let res;
+    try {
+      res = await request({ url: origin + path, method, headers: { "Content-Type": "application/json" }, ...(method === "POST" ? { body: "{}" } : {}), timeoutMs: 20000 });
+    } catch (e) {
+      throw new Error(`Can't reach the agent host at ${origin} (${e?.message || e}).`);
+    }
+    let data = {};
+    try { data = res.body ? JSON.parse(res.body) : {}; } catch { /* non-JSON */ }
+    if (res.status < 200 || res.status >= 300) {
+      const err = new Error(data.error || `The agent host answered HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+  return { start: () => go("POST", "/enroll/start"), poll: (id) => go("GET", `/enroll/${encodeURIComponent(id)}`) };
+}
+
 export function apply(ctx) {
   const React = ctx.react;
   const h = React.createElement;
@@ -225,11 +248,75 @@ export function apply(ctx) {
     const clear = () => { localStorage.removeItem(TOKEN_KEY); infoCache = null; setState("Token removed."); };
     const btn = (labelText, onClick, variant) =>
       ui?.Button ? h(ui.Button, { onClick, disabled: busy, variant, size: "sm" }, labelText) : h("button", { onClick, disabled: busy }, labelText);
+
+    // ---- Connect ----
+    const flow = connectFlow(ctx.host.request, ORIGIN);
+    const [cn, setCn] = React.useState(null); // null | {phase: waiting|confirm|failed|done, ...}
+    const timer = React.useRef(null);
+    React.useEffect(() => () => clearTimeout(timer.current), []);
+    const stop = () => { clearTimeout(timer.current); setCn(null); };
+    const begin = async () => {
+      clearTimeout(timer.current);
+      try {
+        const st = await flow.start();
+        const deadline = Date.now() + (st.expires_in + 30) * 1000;
+        setCn({ phase: "waiting", st, status: "waiting" });
+        const tick = async () => {
+          if (Date.now() > deadline) return setCn({ phase: "failed", text: "That code expired. Press Connect to get a new one." });
+          try {
+            const p = await flow.poll(st.id);
+            if (p.status === "connected" && p.token) return setCn({ phase: "confirm", st, token: p.token });
+            if (p.status === "connected") return setCn({ phase: "failed", text: "That code was already used. Press Connect to start again." });
+            if (p.status === "denied") return setCn({ phase: "failed", text: "The admin of this host did not allow it. Ask them if that is a mistake." });
+            if (p.status === "expired") return setCn({ phase: "failed", text: "That code expired. Press Connect to get a new one." });
+            setCn({ phase: "waiting", st, status: p.status, left: p.expires_in });
+          } catch (e) {
+            if (e.status === 404) return setCn({ phase: "failed", text: "The host forgot that code (it may have restarted). Press Connect to start again." });
+            // a hiccup (network, relay): keep trying until the code expires
+          }
+          timer.current = setTimeout(tick, 3000);
+        };
+        timer.current = setTimeout(tick, 2000);
+      } catch (e) {
+        setCn({ phase: "failed", text: e.status === 404 ? "This host doesn't offer Connect. Paste the token you were given instead (below)." : e.message });
+      }
+    };
+    const accept = () => {
+      localStorage.setItem(TOKEN_KEY, cn.token);
+      infoCache = null;
+      setState("Connected: a personal token is saved on this device. Use Test connection to check it.");
+      setCn({ phase: "done" });
+    };
+    const connectBlock = () => {
+      if (cn?.phase === "waiting") {
+        const { st } = cn;
+        return h("div", { style: { display: "grid", gap: "var(--space-2, 8px)" } },
+          h("p", null, `1. In Buzz, send a direct message to ${st.bot?.name || "the host's bot"}${st.bot?.npub ? ` (${st.bot.npub})` : ""}.`),
+          h("p", null, "2. Put this code in the message:"),
+          h("p", { style: { fontFamily: "var(--font-mono, monospace)", fontSize: "1.6em", letterSpacing: "0.1em", userSelect: "all" } }, st.code),
+          muted(cn.status === "pending_approval"
+            ? "Waiting for the admin of this host to approve you. Keep this open."
+            : `Waiting for your message. The code works for ${Math.max(1, Math.round((cn.left ?? st.expires_in) / 60))} more minutes.`),
+          h("div", null, btn("Cancel", stop, "ghost")));
+      }
+      if (cn?.phase === "confirm") {
+        return h("div", { style: { display: "grid", gap: "var(--space-2, 8px)" } },
+          h("p", null, "The bot replied with a confirmation word. Is it this one?"),
+          h("p", { style: { fontSize: "1.6em", fontWeight: 600 } }, cn.st.word),
+          h("div", { style: { display: "flex", gap: "var(--space-2, 8px)" } },
+            btn("Yes, it matches: save", accept, "prominent"), btn("No", () => { setCn({ phase: "failed", text: "Not saved. If you did not start this, tell the admin of this host." }); }, "ghost")));
+      }
+      return h("div", { style: { display: "grid", gap: "var(--space-2, 8px)" } },
+        cn?.phase === "failed" ? h("p", { role: "status" }, cn.text) : null,
+        btn("Connect", begin, "prominent"),
+        muted("Connect gets you your own token without copying anything: you send a short code to the host's bot in Buzz."));
+    };
     return h("div", { className: "ui-card", style: { padding: "var(--space-panel-inset, 16px)", display: "grid", gap: "var(--space-2, 8px)" } },
       h("p", null, `Agent host: ${ORIGIN}`),
       hostName ? h("p", null, `Agents run on: ${hostName}`) : null,
-      muted("Paste the token from the host's token file (see the agent host README)."),
-      label("Bearer token", text(value, setValue, { type: "password", placeholder: "Paste token", aria: "Bearer token" })),
+      connectBlock(),
+      muted("Or, if the host's admin gave you a token, paste it here (see the agent host README)."),
+      label("Token", text(value, setValue, { type: "password", placeholder: "Paste token", aria: "Token" })),
       h("div", { style: { display: "flex", gap: "var(--space-2, 8px)" } },
         btn("Save", save, "prominent"), btn("Test connection", test, "subtle"), btn("Remove", clear, "ghost")),
       h("p", { role: "status" }, state),

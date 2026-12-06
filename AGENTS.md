@@ -94,6 +94,10 @@ Only if the person wants each new agent's profile published automatically:
 
 and keep `profile_publisher` in `config.json` pointing at `tools/publish_profile.mjs`, then `systemctl --user restart agent-host.service`.
 
+### 6b. Optional: personal tokens (Connect)
+
+Only if the person wants each user to have their own token without copying a secret, and the `buzz` CLI is on this machine. Follow [docs/ENROLLMENT.md](docs/ENROLLMENT.md): `--enroller-init`, then `--enroller-mint` (the person's owner key must come from **them**, on stdin; never ask for it in a message and never log it), `--enroller-profile`, `--enroller-check`, then enable `enroller` in `config.json` and restart. Add people with `--add-user`.
+
 ### 7. Build the plugin
 
 Follow [docs/PLUGIN.md](docs/PLUGIN.md): run `python3 scripts/build_plugin.py --origin https://<address-from-step-5>` (the label defaults to the machine name taken from the address, for example `castitat.example.ts.net` gives "Castitat", else "Self-hosted"; add `--label "Name"` to choose one). It writes `plugin/dist/agent-host/`. Give the person that folder's path and, if their desktop is another computer, how to copy it (for example `scp -r`). Tell them to add it with **Settings, Plugins, Manage plugins, Add, Browse**.
