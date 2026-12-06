@@ -13,6 +13,8 @@ TV pairing code:
 There is no background loop: the DM check runs inside the plugin's "done yet?" request (see Enroller.check), and only
 while a code is open. Tokens are stored as SHA-256 hashes; the plain token only ever exists in memory until delivered.
 """
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -142,20 +144,49 @@ class Users:
     """<base>/users.json, mode 600: {"users": {pubkey: {name, status, added, via, tokens: [{sha256, created, last_used, label}]}}}.
     status: approved | revoked. Plain tokens are never stored."""
 
+    _LOCKS = {}
+    _LOCKS_GUARD = threading.Lock()
+
     def __init__(self, path, now=time.time):
-        self.path, self.now, self.lock = Path(path), now, threading.RLock()
+        self.path, self.now = Path(path), now
+        with Users._LOCKS_GUARD:   # one lock per file for the whole process, however many Users objects exist
+            self.lock = Users._LOCKS.setdefault(str(self.path), threading.RLock())
+        self._depth = 0
+
+    @contextlib.contextmanager
+    def _txn(self):
+        """Exclusive access to the file: the process-wide lock plus a file lock (so the command line is covered too)."""
+        with self.lock:
+            if self._depth:
+                yield
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.path.with_name(self.path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                self._depth = 1
+                yield
+            finally:
+                self._depth = 0
+                os.close(fd)
 
     def _load(self):
         try:
-            d = json.loads(self.path.read_text())
-            return d if isinstance(d.get("users"), dict) else {"users": {}}
-        except (OSError, ValueError, AttributeError):
+            text = self.path.read_text()
+        except FileNotFoundError:
             return {"users": {}}
+        try:
+            d = json.loads(text)
+        except ValueError:
+            raise EnrollError(500, "the guest list file is damaged; fix or restore users.json")
+        if not isinstance(d, dict) or not isinstance(d.get("users"), dict):
+            raise EnrollError(500, "the guest list file is damaged; fix or restore users.json")
+        return d
 
     def _save(self, d):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        tmp = self.path.with_name("%s.%d.%s.tmp" % (self.path.name, os.getpid(), secrets.token_hex(4)))
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(json.dumps(d, indent=1))
         os.replace(tmp, self.path)
@@ -163,7 +194,7 @@ class Users:
     def add(self, pub, name=None, via="admin"):
         """Put a person on the guest list (or restore a revoked one). Returns their record."""
         pub = to_hex_pub(pub)
-        with self.lock:
+        with self._txn():
             d = self._load()
             u = d["users"].setdefault(pub, {"tokens": [], "added": int(self.now()), "via": via})
             u["status"] = "approved"
@@ -176,7 +207,7 @@ class Users:
     def revoke(self, pub):
         """Remove access: their tokens stop working at once. False if they were never on the list."""
         pub = to_hex_pub(pub)
-        with self.lock:
+        with self._txn():
             d = self._load()
             u = d["users"].get(pub)
             if not u:
@@ -205,7 +236,7 @@ class Users:
 
     def issue_token(self, pub, label="plugin"):
         """A new personal token for an approved person. The plain token is returned once and never stored."""
-        with self.lock:
+        with self._txn():
             d = self._load()
             u = d["users"].get(pub)
             if not u or u.get("status") != "approved":
@@ -228,7 +259,7 @@ class Users:
             for t in u.get("tokens", []):
                 if secrets.compare_digest(t.get("sha256", ""), h):
                     if (t.get("last_used") or 0) < self.now() - 3600:
-                        with self.lock:
+                        with self._txn():
                             d2 = self._load()
                             for t2 in d2["users"].get(p, {}).get("tokens", []):
                                 if t2.get("sha256") == h:

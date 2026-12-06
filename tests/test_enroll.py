@@ -3,6 +3,7 @@ relay (FakeBot) and every Nostr event in it is really signed, so the signature c
 python3 -m unittest discover tests"""
 import hashlib
 import json
+import os
 import secrets
 import sys
 import time
@@ -376,3 +377,34 @@ class KeysAndSignatures(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UsersConcurrencyTests(unittest.TestCase):
+    def test_parallel_writers_keep_every_update(self):
+        import tempfile
+        import threading
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "users.json")
+            pubs = ["%064x" % (i + 1) for i in range(20)]
+
+            def work(p):
+                u = enroll.Users(path)   # separate objects, as the server makes them
+                u.add(p, name="n")
+                u.issue_token(p)
+            ts = [threading.Thread(target=work, args=(p,)) for p in pubs]
+            [t.start() for t in ts]
+            [t.join() for t in ts]
+            rows = enroll.Users(path).rows()
+            self.assertEqual(len(rows), 20)
+            self.assertTrue(all(r["tokens"] == 1 for r in rows))
+
+    def test_damaged_file_is_an_error_not_an_empty_list(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "users.json")
+            with open(path, "w") as f:
+                f.write("{not json")
+            with self.assertRaises(enroll.EnrollError):
+                enroll.Users(path).add("%064x" % 1)
+            with open(path) as f:
+                self.assertEqual(f.read(), "{not json")
