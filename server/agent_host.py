@@ -15,9 +15,13 @@ agent's private key ever touching their laptop.
   GET    /health                                      -> {ok: true}  (no token; for monitoring)
   GET    /plugin/ , /plugin/agent-host.json, /plugin/manifest.json, /plugin/plugin.js
                                                       -> the Desktop plugin for THIS server (no token; only when public_origin is set)
+  POST   /enroll/start                                -> {id, code, word, bot, ...}  a one-time Connect code (no token; needs the enrolment bot)
+  GET    /enroll/<id>                                 -> {status, token?, word?}  the plugin asks until the person has DMed the code to the bot
 
 Security model, in short (full version in docs/SECURITY.md):
-  * every request except /health and the public /plugin/ files needs "Authorization: Bearer <token>";
+  * every request except /health, the public /plugin/ files and /enroll/ needs "Authorization: Bearer <token>": the shared
+    admin token, or a personal token made by Connect (docs/ENROLLMENT.md). A person with a personal token sees and edits
+    only the agents they created;
   * /activate also needs the owner's own signature (a NIP-OA auth tag), checked against an allowlist;
   * names, paths and env var names are validated; nothing user-supplied reaches a shell;
   * the relay an agent registers on is chosen once at /provision (relay_url), validated, and never changed;
@@ -46,6 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import enroll  # noqa: E402
 import plugin_build  # noqa: E402
 
 VERSION = "0.2.0"
@@ -124,6 +129,13 @@ DEFAULT_CONFIG = {
     # Working directory for the profile publisher (where its node_modules live). Default: this service's own.
     "profile_publisher_cwd": None,
     "agent_idle_timeout_secs": 300,
+    # The guest list and personal tokens (hashed). Default: <base_dir>/users.json
+    "users_file": None,
+    # true: the token file still works as an admin token. false: only personal tokens work (the shared token is retired).
+    "shared_token": True,
+    # Connect-by-DM enrolment, see docs/ENROLLMENT.md. Needs the `buzz` CLI, `--enroller-init` and `--enroller-mint`.
+    # {"enabled": true, "buzz_bin": "buzz", "name": "Enroller"}
+    "enroller": {},
 }
 
 
@@ -181,6 +193,9 @@ class Cfg:
         self.profile_publisher = c["profile_publisher"]
         self.profile_cwd = os.path.expanduser(c["profile_publisher_cwd"]) if c.get("profile_publisher_cwd") else None
         self.idle_timeout = int(c["agent_idle_timeout_secs"])
+        self.users_file = self.base_path(c["users_file"]) if c.get("users_file") else self.base / "users.json"
+        self.shared_token = bool(c["shared_token"])
+        self.enroller_cfg = dict(c.get("enroller") or {})
         for o in self._owners_cfg:
             if not HEX64.match(o):
                 raise SystemExit(f"config: owner {o!r} is not a 64-character hex public key")
@@ -229,6 +244,16 @@ class Cfg:
 
 
 CFG = None  # set in main() / by tests
+ENROLLER = None  # enroll.Enroller when the enrolment bot is set up; set in main() / by tests
+
+
+def users():
+    return enroll.Users(CFG.users_file)
+
+
+def allowed_signers():
+    """Keys whose auth tag may activate an agent here: the configured owners and everyone on the guest list."""
+    return CFG.owners | users().approved()
 
 
 RELAY_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -429,6 +454,24 @@ def schnorr_verify(pub32: bytes, msg32: bytes, sig64: bytes) -> bool:
         return R is not None and R[1] % 2 == 0 and R[0] == r
     except Exception:
         return False
+
+
+def schnorr_sign(msg32: bytes, secret_hex: str) -> bytes:
+    """BIP-340 signature. Only used to mint the enrolment bot's auth tag from the owner's key (--enroller-mint)."""
+    d = int(secret_hex, 16)
+    if not 1 <= d < _N:
+        raise ValueError("bad secret key")
+    P = _mul(_G, d)
+    if P[1] % 2:
+        d = _N - d
+    px = P[0].to_bytes(32, "big")
+    k = int.from_bytes(_tagged("BIP0340/nonce", d.to_bytes(32, "big") + px + msg32 + pysecrets.token_bytes(32)), "big") % (_N - 1) + 1
+    R = _mul(_G, k)
+    if R[1] % 2:
+        k = _N - k
+    rx = R[0].to_bytes(32, "big")
+    e = int.from_bytes(_tagged("BIP0340/challenge", rx + px + msg32), "big") % _N
+    return rx + ((k + e * d) % _N).to_bytes(32, "big")
 
 
 def auth_message(agent_pub, conditions):
@@ -681,6 +724,24 @@ def write_agent_files(st, cfg):
                f"[Service]\nWorkingDirectory={st['workdir']}\n", 0o644)
 
 
+# ------------------------------------------------------------------ who is asking
+ADMIN = {"kind": "admin", "pub": None}
+
+
+def by(who):
+    return who["pub"] if who["kind"] == "user" else "admin"
+
+
+def check_access(st, who):
+    """A person with a personal token reaches only the agents they created or own. Answers 404, not 403, so
+    other people's agent names are not revealed. The admin token reaches everything."""
+    if who["kind"] == "admin":
+        return st
+    if who["pub"] not in (st.get("creator"), st.get("owner")):
+        raise ApiError(404, "no such agent")
+    return st
+
+
 # ------------------------------------------------------------------ operations
 def gc_unactivated():
     for f in CFG.state.glob("*.json"):
@@ -693,7 +754,7 @@ def gc_unactivated():
                 audit("gc_error", name=st["name"], error=str(e))
 
 
-def provision(body):
+def provision(body, who=ADMIN):
     gc_unactivated()
     cfg = validate_config(body, creating=True)
     name = cfg["name"]
@@ -707,7 +768,8 @@ def provision(body):
     pub = pubkey_of(key)
     if is_new:
         workdir.mkdir(parents=True, exist_ok=True)
-    st = {"name": name, "pubkey": pub, "owner": None, "status": "provisioned", "created": int(time.time()),
+    st = {"name": name, "pubkey": pub, "owner": None, "creator": who["pub"], "status": "provisioned",
+          "created": int(time.time()),
           "workdir": str(workdir), "workdir_created": is_new,
           "config": {k: v for k, v in cfg.items() if k != "env_vars"},
           "env_names": sorted(cfg.get("env_vars", {})),
@@ -718,16 +780,18 @@ def provision(body):
     write_agent_files(st, {**cfg, "env_vars": st["secret_env"]})
     if new_relay:
         audit("new_relay", relay=relay, name=name)
-    audit("provision", name=name, pubkey=pub, harness=cfg["harness"], relay=relay, env_names=st["env_names"])
+    audit("provision", name=name, pubkey=pub, harness=cfg["harness"], relay=relay, env_names=st["env_names"], by=by(who))
     return {"pubkey": pub, "name": name, "workdir": str(workdir)}
 
 
-def activate(body):
+def activate(body, who=ADMIN):
     pub = body.get("pubkey")
-    st = load_state(pub)
+    st = check_access(load_state(pub), who)
     if st["status"] != "provisioned":
         raise ApiError(409, f"agent is {st['status']}")
-    owner = verify_auth_tag(body.get("auth"), pub, CFG.owners)
+    owner = verify_auth_tag(body.get("auth"), pub, allowed_signers())
+    if who["kind"] == "user" and owner != who["pub"]:
+        raise ApiError(403, "your token can only activate agents owned by you")
     name = st["name"]
     write_file(CFG.secrets / f"{name}.authtag", json.dumps(body["auth"], separators=(",", ":")))
     st["owner"], st["status"] = owner, "active"
@@ -735,7 +799,7 @@ def activate(body):
     write_agent_files(st, {**st["config"], "env_vars": st.get("secret_env", {})})
     systemctl("daemon-reload")
     rc = systemctl("enable", "--now", CFG.unit(name))
-    audit("activate", name=name, pubkey=pub, owner=owner, systemctl_rc=rc)
+    audit("activate", name=name, pubkey=pub, owner=owner, systemctl_rc=rc, by=by(who))
     publish_profile(st)
     return {"ok": True, "name": name}
 
@@ -773,8 +837,8 @@ def public_view(st):
             "env_vars": {k: {"set": True} for k in st.get("secret_env", {})}}
 
 
-def edit(pub, body):
-    st = load_state(pub)
+def edit(pub, body, who=ADMIN):
+    st = check_access(load_state(pub), who)
     cfg_in = validate_config(body, creating=False)
     cfg = dict(st["config"])
     env_vars = dict(st.get("secret_env", {}))
@@ -795,7 +859,7 @@ def edit(pub, body):
         restarted = True
     if st["status"] == "active" and {"display_name", "description", "avatar_url"} & set(cfg_in):
         publish_profile(st)
-    audit("edit", name=st["name"], fields=sorted(cfg_in), env_names=st["env_names"], restarted=restarted)
+    audit("edit", name=st["name"], fields=sorted(cfg_in), env_names=st["env_names"], restarted=restarted, by=by(who))
     return {"ok": True, "restarted": restarted}
 
 
@@ -811,10 +875,10 @@ def destroy(st):
     # the agent's folder is always kept
 
 
-def delete(pub):
-    st = load_state(pub)
+def delete(pub, who=ADMIN):
+    st = check_access(load_state(pub), who)
     destroy(st)
-    audit("delete", name=st["name"], pubkey=pub)
+    audit("delete", name=st["name"], pubkey=pub, by=by(who))
     return {"ok": True, "folder_kept": st["workdir"]}
 
 
@@ -842,6 +906,8 @@ class RateLimit:
 
 
 PLUGIN_LIMIT = RateLimit()
+ENROLL_START_LIMIT = RateLimit(10, 600)  # per client address
+ENROLL_POLL_LIMIT = RateLimit(120, 60)
 
 
 def plugin_page(b):
@@ -857,12 +923,12 @@ def plugin_page(b):
 </head><body>
 <h1>{e(b["label"])} agents</h1>
 <p>A Buzz Desktop plugin. It adds an agent type, <b>{e(b["label"])}</b>, whose agents run on this server instead of on your laptop.
-The plugin talks only to <code>{e(base)}</code>, and you need the access token from whoever runs this server (it is not on this page).</p>
+The plugin talks only to <code>{e(base)}</code>. To use it you need to be allowed by whoever runs this server (nothing secret is on this page).</p>
 <h2>Install</h2>
 <ol>
 <li>Open this link on a computer with Buzz Desktop: <a href="{e(link)}">Install the plugin in Buzz</a>. Buzz shows what the plugin may do (call {e(base)}) and asks you to approve.</li>
 <li>If the link does not open Buzz, use Buzz's plugin settings to install from a URL, with the values below.</li>
-<li>In Buzz open Settings, find <b>{e(b["label"])} agents</b> and paste the access token you were given.</li>
+<li>In Buzz open Settings, find <b>{e(b["label"])} agents</b> and press <b>Connect</b>. It shows a short code: send it in a direct message to the bot it names, inside Buzz. Buzz proves it is you; the plugin then saves your own token by itself. (If the person who runs this server gave you a token instead, paste it there.)</li>
 <li>Create an agent: New agent, Harness, <b>{e(b["label"])}</b>.</li>
 </ol>
 <h2>Values</h2>
@@ -919,10 +985,33 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_raw(200, b["plugin_js"], "text/javascript; charset=utf-8")
         return self.send(404, {"error": "not found"})
 
-    def authed(self):
-        want = CFG.token_file.read_text().strip() if CFG.token_file.exists() else ""
+    def who(self):
+        """The caller: the admin (shared token), a person (personal token), or None."""
         got = self.headers.get("Authorization", "")
-        return bool(want) and got.startswith("Bearer ") and hmac.compare_digest(got[7:], want)
+        if not got.startswith("Bearer "):
+            return None
+        tok = got[7:]
+        want = CFG.token_file.read_text().strip() if CFG.shared_token and CFG.token_file.exists() else ""
+        if want and hmac.compare_digest(tok, want):
+            return ADMIN
+        pub = users().find(tok)
+        return {"kind": "user", "pub": pub} if pub else None
+
+    def enroll_route(self, method, path):
+        """Public Connect endpoints: no token (the person has none yet), rate limited per client address."""
+        if ENROLLER is None:
+            return self.send(404, {"error": "this host has no enrolment bot; use the token you were given"})
+        who = self.client_address[0]
+        if method == "POST" and path == "/enroll/start":
+            if not ENROLL_START_LIMIT.allow(who):
+                return self.send(429, {"error": "too many attempts, try again later"})
+            return self.send(200, ENROLLER.start())
+        m = re.match(r"^/enroll/([A-Za-z0-9_-]{16,32})$", path)
+        if method == "GET" and m:
+            if not ENROLL_POLL_LIMIT.allow(who):
+                return self.send(429, {"error": "too many requests"})
+            return self.send(200, ENROLLER.poll(m.group(1)))
+        return self.send(404, {"error": "not found"})
 
     def handle_any(self, method):
         try:
@@ -931,7 +1020,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {"ok": True})
             if method == "GET" and (path == "/plugin" or path.startswith("/plugin/")):
                 return self.serve_plugin(path)
-            if not self.authed():
+            if path.startswith("/enroll/"):
+                return self.enroll_route(method, path)
+            who = self.who()
+            if who is None:
                 raise ApiError(401, "bad or missing bearer token")
             body = {}
             if method in ("POST", "PUT"):
@@ -950,17 +1042,17 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/relays":
                 return self.send(200, relays_view())
             if method == "POST" and path == "/provision":
-                return self.send(200, provision(body))
+                return self.send(200, provision(body, who))
             if method == "POST" and path == "/activate":
-                return self.send(200, activate(body))
+                return self.send(200, activate(body, who))
             if m and method == "GET":
-                return self.send(200, public_view(load_state(m.group(1))))
+                return self.send(200, public_view(check_access(load_state(m.group(1)), who)))
             if m and method == "PUT":
-                return self.send(200, edit(m.group(1), body))
+                return self.send(200, edit(m.group(1), body, who))
             if m and method == "DELETE":
-                return self.send(200, delete(m.group(1)))
+                return self.send(200, delete(m.group(1), who))
             raise ApiError(404, "not found")
-        except ApiError as e:
+        except (ApiError, enroll.EnrollError) as e:
             self.send(e.code, {"error": e.msg})
         except Exception as e:
             audit("error", path=self.path, error=type(e).__name__)
@@ -979,15 +1071,107 @@ class Handler(BaseHTTPRequestHandler):
         self.handle_any("DELETE")
 
 
-def init_dirs():
+def init_dirs(quiet=False):
     for d in (CFG.agents, CFG.secrets, CFG.prompts, CFG.state):
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o700)
-    if not CFG.token_file.exists():
+    if quiet:
+        if CFG.shared_token and not CFG.token_file.exists():
+            write_file(CFG.token_file, pysecrets.token_hex(24) + "\n")
+    elif not CFG.shared_token:
+        print("shared token is off (shared_token: false): only personal tokens work")
+    elif not CFG.token_file.exists():
         write_file(CFG.token_file, pysecrets.token_hex(24) + "\n")
-        print(f"created token: {CFG.token_file} (paste it into the plugin's settings once)")
+        print(f"created token: {CFG.token_file} (the admin token; people should use Connect instead)")
     else:
         print(f"token exists: {CFG.token_file}")
+
+
+# ------------------------------------------------------------------ enrolment bot setup
+def enroller_files():
+    return CFG.secrets / "enroller.key", CFG.secrets / "enroller.authtag"
+
+
+def build_enroller():
+    """The enrolment bot, or None when it is off or not set up yet (then /enroll/ answers 404)."""
+    c = CFG.enroller_cfg
+    if not c.get("enabled"):
+        return None
+    key_f, tag_f = enroller_files()
+    if not (key_f.exists() and tag_f.exists()):
+        print("enroller: enabled but not set up; run --enroller-init and --enroller-mint (docs/ENROLLMENT.md)", file=sys.stderr)
+        return None
+    key = key_f.read_text().strip()
+    bot = enroll.BuzzCli(c.get("buzz_bin") or "buzz", CFG.relay_url, key, tag_f.read_text().strip())
+    e = enroll.Enroller(users(), bot, pubkey_of(key), lambda: CFG.owners, schnorr_verify, CFG.host_name,
+                        c.get("name") or "Enroller")
+    e.audit = audit
+    return e
+
+
+def enroller_cli(args):
+    key_f, tag_f = enroller_files()
+    if args.enroller_init:
+        if not key_f.exists():
+            write_file(key_f, enroll.new_key() + "\n")
+        pub = pubkey_of(key_f.read_text().strip())
+        print(f"enrolment bot key: {key_f}\nbot public key: {pub}\nbot npub:       {enroll.to_npub(pub)}\n"
+              "Next: mint its auth tag from an owner key (echo OWNER_SECRET_HEX | agent_host.py --config ... --enroller-mint),\n"
+              "then --enroller-profile and --enroller-check. See docs/ENROLLMENT.md.")
+    elif args.enroller_mint:
+        if not key_f.exists():
+            sys.exit("run --enroller-init first")
+        try:
+            owner_sk = enroll.to_hex_secret(sys.stdin.readline())
+        except ValueError:
+            sys.exit("the owner secret key must arrive on stdin as 64 hex characters or an nsec1...")
+        owner = pubkey_of(owner_sk)
+        if owner not in CFG.owners:
+            sys.exit("that key is not one of this host's owners; the relay would not admit the bot for a stranger")
+        bot_pub = pubkey_of(key_f.read_text().strip())
+        sig = schnorr_sign(auth_message(bot_pub, ""), owner_sk).hex()
+        write_file(tag_f, json.dumps(["auth", owner, "", sig], separators=(",", ":")) + "\n")
+        print(f"auth tag written: {tag_f} (signed by {owner[:12]}...)")
+    else:
+        e = build_enroller_forced()
+        if args.enroller_profile:
+            e.bot.set_profile(CFG.enroller_cfg.get("name") or "Enroller",
+                              f"Pairing bot for the {CFG.host_name} agent host. DM it the code the Buzz plugin shows you.")
+            print("profile set")
+        else:
+            e.bot.ping()
+            print(f"ok: the bot is admitted to {CFG.relay_url} and can read its channels")
+
+
+def build_enroller_forced():
+    CFG.enroller_cfg["enabled"] = True
+    e = build_enroller()
+    if e is None:
+        sys.exit("the bot is not set up: run --enroller-init and --enroller-mint first")
+    return e
+
+
+def users_cli(args):
+    u = users()
+    if args.add_user:
+        try:
+            rec = u.add(args.add_user, args.name)
+        except ValueError as e:
+            sys.exit(f"error: {e}")
+        print(f"added {rec['name']} ({enroll.to_hex_pub(args.add_user)})")
+    elif args.revoke_user:
+        try:
+            ok = u.revoke(args.revoke_user)
+        except ValueError as e:
+            sys.exit(f"error: {e}")
+        print("revoked: their personal tokens stopped working" if ok else "no such person on the guest list")
+    else:
+        rows = u.rows()
+        for r in rows:
+            print(f"{r['status']:8} {r['name'] or '-':20} {r['npub']}  tokens={r['tokens']} last_used="
+                  f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(r['last_used'])) if r['last_used'] else 'never'}")
+        if not rows:
+            print("the guest list is empty (owners in the config always count)")
 
 
 def load_config(path):
@@ -1000,13 +1184,29 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="buzz-beacon-agent-plugin")
     ap.add_argument("--config", default=os.environ.get("AGENT_HOST_CONFIG"), help="path to config.json")
     ap.add_argument("--init", action="store_true", help="create the data folders and a token, then exit")
+    ap.add_argument("--add-user", metavar="KEY", help="put a person (npub or hex) on the guest list, then exit")
+    ap.add_argument("--name", help="their name, for --add-user")
+    ap.add_argument("--list-users", action="store_true", help="show the guest list, then exit")
+    ap.add_argument("--revoke-user", metavar="KEY", help="remove a person; their personal tokens stop working, then exit")
+    ap.add_argument("--enroller-init", action="store_true", help="create the enrolment bot's key, then exit")
+    ap.add_argument("--enroller-mint", action="store_true", help="sign the bot's auth tag; owner secret on stdin, then exit")
+    ap.add_argument("--enroller-profile", action="store_true", help="publish the bot's name so people can find it, then exit")
+    ap.add_argument("--enroller-check", action="store_true", help="check the bot can reach the relay, then exit")
     args = ap.parse_args(argv)
     CFG = load_config(args.config)
-    init_dirs()
+    init_dirs(quiet=bool(args.add_user or args.revoke_user or args.list_users or args.enroller_init
+                         or args.enroller_mint or args.enroller_profile or args.enroller_check))
     if args.init:
         return
+    if args.add_user or args.revoke_user or args.list_users:
+        return users_cli(args)
+    if args.enroller_init or args.enroller_mint or args.enroller_profile or args.enroller_check:
+        return enroller_cli(args)
     if not CFG.owners and not CFG.owners_file:
         sys.exit("config: 'owners' is empty (and no owners_file). Add your 64-character hex public key; nobody could activate an agent.")
+    global ENROLLER
+    ENROLLER = build_enroller()
+    print(f"enrolment bot: {'on, ' + enroll.to_npub(ENROLLER.bot_pub) if ENROLLER else 'off'}", flush=True)
     print(f"buzz-beacon-agent-plugin on {CFG.listen_host}:{CFG.listen_port} (data: {CFG.base})", flush=True)
     ThreadingHTTPServer((CFG.listen_host, CFG.listen_port), Handler).serve_forever()
 

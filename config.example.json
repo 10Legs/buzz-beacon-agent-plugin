@@ -22,5 +22,7 @@
   "claude_adapter_package": "@agentclientprotocol/claude-agent-acp",
   "codex_adapter_package": "@zed-industries/codex-acp",
   "profile_publisher": ["node", "/path/to/buzz-beacon-agent-plugin/tools/publish_profile.mjs"],
-  "agent_idle_timeout_secs": 300
+  "agent_idle_timeout_secs": 300,
+  "shared_token": true,
+  "enroller": {"enabled": false, "buzz_bin": "buzz", "name": "Enroller"}
 }

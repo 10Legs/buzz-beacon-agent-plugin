@@ -1,10 +1,12 @@
 # HTTP API
 
-The service speaks JSON over HTTP on `127.0.0.1:<listen_port>`; you put HTTPS in front of it. Every endpoint except `/health` and the public `/plugin/` files (below) needs the header
+The service speaks JSON over HTTP on `127.0.0.1:<listen_port>`; you put HTTPS in front of it. Every endpoint except `/health`, the public `/plugin/` files and the public `/enroll/` routes (below) needs the header
 
 ```
-Authorization: Bearer <contents of the token file>
+Authorization: Bearer <token>
 ```
+
+The token is either the shared admin token (the contents of the token file; it can be switched off with `"shared_token": false`) or a personal token made by Connect (starts with `bu1_`). A personal token reaches only the agents its owner created: other people's agents answer 404, and `/activate` only accepts the token holder's own signature. See [ENROLLMENT.md](ENROLLMENT.md).
 
 Errors are always `{"error": "<plain-language message>"}` with a status code, so a client can show the message as it is.
 
@@ -124,3 +126,12 @@ Only when `public_origin` is set in the config; otherwise each answers 404 with 
 | `/plugin/` | A small web page: what the plugin is, the address it calls, install steps and its SHA-256. |
 | `/plugin/agent-host.json` | The single-file artifact Buzz Desktop installs from a URL (`{"manifest": ..., "code": ...}`). |
 | `/plugin/manifest.json`, `/plugin/plugin.js` | The same plugin as the files `scripts/build_plugin.py` writes, byte for byte. |
+
+## Connect (no token)
+
+Only when the enrolment bot is set up; otherwise 404. Rate limited per client address. See [ENROLLMENT.md](ENROLLMENT.md).
+
+| Route | Returns |
+| --- | --- |
+| `POST /enroll/start` | `{id, code, word, expires_in, host_name, bot: {name, pubkey, npub}}`. A one-time code, valid 10 minutes (10 starts per client per 10 minutes, 30 open codes in all; 429 beyond that). `id` is the secret the plugin polls with. |
+| `GET /enroll/<id>` | `{status, expires_in, word?, token?}`. `status` is `waiting`, `pending_approval`, `connected`, `denied` or `expired`. On `connected` the personal `token` is included **once** (later polls say `delivered: true`). Each poll makes the host check the bot's direct messages once. 404 if the id is unknown or forgotten (the host restarted). |
