@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
+import fs from "node:fs";
 
 const store = new Map();
 globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
@@ -44,7 +45,7 @@ async function provisionFresh(args) {
 const mod = await import(pathToFileURL(path.resolve(process.argv[2] || "plugin/dist/agent-host/plugin.js")).href);
 const stubCtx = {
   react: { createElement: () => null, useState: (v) => [v, () => {}], useEffect: () => {} },
-  host: { request: async (r) => host(r) },
+  host: { ctx: true, async request(r) { if (!this || !this.ctx) throw new TypeError("undefined is not an object (evaluating 'this.ctx')"); return host(r); } },
 };
 mod.apply({ ...stubCtx, agents: { register: (t) => { type = t; } }, settingsCards: { register: (c) => { card = c; } } });
 assert.equal(type.title, "Self-hosted");
@@ -109,7 +110,7 @@ localStorage.setItem("tenlegs.agent-host/token", "t0k"); // same token: force a 
 let type2;
 mod.apply({
   react: { createElement: () => null, useState: (v) => [v, () => {}], useEffect: () => {} },
-  host: { request: async (r) => host(r) },
+  host: { ctx: true, async request(r) { if (!this || !this.ctx) throw new TypeError("undefined is not an object (evaluating 'this.ctx')"); return host(r); } },
   agents: { register: (t) => { type2 = t; } },
   settingsCards: { register: () => {} },
 });
@@ -136,3 +137,9 @@ assert.equal(agents[PK].config.relay_url, "wss://anything.example");
   await assert.rejects(mod.connectFlow(async () => { throw new Error("offline"); }, "https://h.example").start(), /Can't reach the agent host at https:\/\/h.example \(offline\)/);
 }
 console.log("plugin smoke: ok");
+
+// The real host.request needs `this`: handing it over unbound (connectFlow(ctx.host.request, ...)) breaks Connect.
+{
+  const src = fs.readFileSync(path.resolve(process.argv[2] || "plugin/dist/agent-host/plugin.js"), "utf8");
+  assert.ok(!/connectFlow\(ctx\.host\.request[,)]/.test(src), "host.request must not be passed unbound");
+}
