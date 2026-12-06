@@ -3,6 +3,7 @@
   "listen_port": 8795,
   "base_dir": "~/buzz-beacon-agent-plugin",
   "host_name": "my-server",
+  "public_origin": "https://agents.example.com",
   "relay_url": "wss://your-relay.example",
   "allow_any_relay": false,
   "extra_relays": [],

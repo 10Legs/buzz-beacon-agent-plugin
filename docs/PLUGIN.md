@@ -11,6 +11,28 @@ The source is in `plugin/`:
 | `scripts/build_plugin.py` | Builds the installable folder `plugin/dist/agent-host/`. |
 | `tests/test_build_plugin.py`, `tests/plugin_smoke.mjs` | Tests for the build script, and a smoke test that runs the built plugin against a fake service (needs `node`). |
 
+## Get it from the server
+
+The simplest route: ask whoever runs the server for its link and open `<public_origin>/plugin/`. That page has an install link for Buzz Desktop, the address the plugin will call, and the SHA-256 Buzz checks. The server owner enables it with `public_origin` (and optionally `plugin_label`) in `config.json`; see the README.
+
+```mermaid
+sequenceDiagram
+    participant You
+    participant Svc as agent_host.py
+    participant Buzz as Buzz Desktop
+    You->>Svc: GET public_origin/plugin/ (no token)
+    Svc-->>You: page with install link, URL, sha256, id
+    You->>Buzz: open buzz://plugin-install/?url=...&sha256=...&id=...
+    Buzz->>Svc: GET /plugin/agent-host.json
+    Svc-->>Buzz: single JSON file {manifest, code}
+    Buzz->>Buzz: check SHA-256 and manifest id, show network origin
+    You->>Buzz: approve, then paste the token in the Settings card
+```
+
+What Desktop accepts from a URL: one HTTPS file (no query, at most 8 MiB) that is a JSON object `{manifest, code}` (what `buzzodz plugin pack` writes), installed only if its SHA-256 equals the pinned value and its manifest id equals the pinned id. A folder served as separate files does not install from a URL. Signatures are optional unless the Desktop is set to require them. The served file is built by `server/plugin_build.py`, the same code as `scripts/build_plugin.py`, so `/plugin/manifest.json` and `/plugin/plugin.js` equal that script's output byte for byte.
+
+The rest of this page is the build-from-source path.
+
 ## Why you build it
 
 Buzz Desktop only lets a plugin call HTTPS origins listed in its `manifest.json`, and it asks you to approve them when you install it. So the service's address can't be a setting you type in later. It has to be written into the manifest when you build the plugin.

@@ -1,6 +1,6 @@
 # HTTP API
 
-The service speaks JSON over HTTP on `127.0.0.1:<listen_port>`; you put HTTPS in front of it. Every endpoint except `/health` needs the header
+The service speaks JSON over HTTP on `127.0.0.1:<listen_port>`; you put HTTPS in front of it. Every endpoint except `/health` and the public `/plugin/` files (below) needs the header
 
 ```
 Authorization: Bearer <contents of the token file>
@@ -114,3 +114,13 @@ secrets/<name>.key|.pub|.authtag
 ```
 
 and, in the systemd user folder, `<unit>.d/override.conf` with the agent's `WorkingDirectory`.
+
+## Public plugin files (no token)
+
+Only when `public_origin` is set in the config; otherwise each answers 404 with a hint. Read-only `GET`, rate limited (60 requests a minute per client address, then 429), no secrets.
+
+| Route | Returns |
+| --- | --- |
+| `/plugin/` | A small web page: what the plugin is, the address it calls, install steps and its SHA-256. |
+| `/plugin/agent-host.json` | The single-file artifact Buzz Desktop installs from a URL (`{"manifest": ..., "code": ...}`). |
+| `/plugin/manifest.json`, `/plugin/plugin.js` | The same plugin as the files `scripts/build_plugin.py` writes, byte for byte. |

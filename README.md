@@ -196,6 +196,8 @@ Then [put HTTPS in front of it](#exposing-the-service-over-https) and [build and
 | `base_dir` | `~/buzz-beacon-agent-plugin` | Everything the service owns: `agents/` (env files, launchers, prompts, state), `secrets/` (agent keys), `audit.log`, `token`, `relays.deny`. |
 | `token_file` | `<base_dir>/token` | Where the bearer token is read from (and created by `--init`). |
 | `host_name` | this machine's host name | Where the agents **run**, as people should see it, for example `castitat`. Returned by `/info` and shown in the plugin's Settings card and create form. Display only. |
+| `public_origin` | unset | The HTTPS address people reach this service at (`https://host[:port]`, no path). When set, the service serves its own Buzz Desktop plugin at `<public_origin>/plugin/`, built for that address. Unset: `/plugin/` answers 404. See [Get the plugin from the server](#get-the-plugin-from-the-server). |
+| `plugin_label` | `host_name` | The agent type's name in Desktop for the served plugin. |
 | `relay_url` | none (required) | The **default** community: a `wss://host[:port]` address. Agents created without a `relay_url` of their own connect here. |
 | `allow_any_relay` | `false` | `false`: only `relay_url` and `extra_relays` can be used. `true`: any valid public `wss://` relay that passes the safety checks and is not on the deny list. |
 | `extra_relays` | `[]` | More `wss://` relays to accept when `allow_any_relay` is `false`. They still go through the safety checks. |
@@ -242,6 +244,26 @@ agents.example.com {
 Check it from the computer that runs the app: `curl -s https://<address>/health` should print `{"ok": true}`.
 
 Do not expose the service on the open internet unless you have thought about it. It can create processes on your server. The token and your signature are the only locks. See [docs/SECURITY.md](docs/SECURITY.md).
+
+## Get the plugin from the server
+
+The simplest way to get the plugin: ask whoever runs the server for its address, and open `<public_origin>/plugin/` in a browser (for example `https://agents.example.com/plugin/`). The page says what the plugin is, which address it will call, and has an install link for Buzz Desktop. Then paste the access token you were given. Nothing on that page is secret, and it never contains the token.
+
+The person running the server turns this on by setting `public_origin` in `config.json` to the HTTPS address the service is reachable at.
+
+```mermaid
+flowchart LR
+    A[Server owner sets public_origin] --> B[Service serves /plugin/]
+    B --> C[You open public_origin/plugin/]
+    C --> D[Install link opens Buzz Desktop]
+    D --> E[Buzz fetches agent-host.json and checks its SHA-256]
+    E --> F[You approve the one network origin]
+    F --> G[Paste the token in the plugin's Settings card]
+```
+
+Buzz Desktop installs a plugin from a URL as one JSON file, pinned by its SHA-256 and plugin id; the service builds that file from the same templates and code as `scripts/build_plugin.py` (`server/plugin_build.py`), so the two give identical `manifest.json` and `plugin.js`. The public routes are read-only and rate limited: `/plugin/`, `/plugin/agent-host.json`, `/plugin/manifest.json`, `/plugin/plugin.js`. The hash changes whenever the plugin or its settings change, so use the link from the page.
+
+If you would rather build it yourself, or the server does not publish it:
 
 ## Build and install the plugin in Desktop
 
@@ -380,6 +402,7 @@ From 0.1.x to 0.2.0:
 
 ```
 server/agent_host.py       the service (Python 3, standard library only)
+server/plugin_build.py     builds the plugin from the templates (used by the script and by the service's /plugin/ routes)
 tools/publish_profile.mjs  optional: publishes an agent's profile to the relay (Node.js)
 plugin/                    the Buzz desktop plugin source (templates; built per address)
 scripts/build_plugin.py    builds the plugin for your service address
