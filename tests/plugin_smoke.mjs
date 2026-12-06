@@ -12,13 +12,15 @@ const PK = "a".repeat(64), OWNER = "b".repeat(64);
 const agents = {};
 const calls = [];
 let legacy = false; // simulate an older service without GET /info
+let infoOverride = {}; // fields of GET /info a test replaces
+const INFO = { name: "buzz-beacon-agent-plugin", version: "0.2.0", host_name: "labbox", relay_url: RELAY + "/", allow_any_relay: true, accepted_relays: [RELAY], harnesses: ["claude", "codex"], folder_roots: ["/srv/projects"], new_folder_root: "/srv/projects", new_folder_template: "/srv/projects/<name>" };
 function host(req) {
   calls.push(`${req.method} ${req.url}`);
   assert.equal(req.headers.Authorization, "Bearer t0k");
   const u = new URL(req.url), b = req.body ? JSON.parse(req.body) : null;
   const ok = (o, s = 200) => ({ status: s, headers: {}, body: JSON.stringify(o) });
   if (u.pathname === "/info" && legacy) return ok({ error: "not found" }, 404);
-  if (u.pathname === "/info") return ok({ name: "buzz-beacon-agent-plugin", version: "0.1.0", relay_url: RELAY + "/", harnesses: ["claude", "codex"], folder_roots: ["/srv/projects"], new_folder_root: "/srv/projects", new_folder_template: "/srv/projects/<name>" });
+  if (u.pathname === "/info") return ok({ ...INFO, ...infoOverride });
   if (u.pathname === "/provision") { if (agents[PK]) return ok({ error: "exists" }, 409); agents[PK] = { name: b.name, status: "provisioned", config: b }; return ok({ pubkey: PK }); }
   if (u.pathname === "/activate") { agents[PK].status = "active"; agents[PK].owner = b.auth[1]; return ok({}); }
   const m = u.pathname.match(/^\/agent\/(\w+)$/);
@@ -32,14 +34,19 @@ function host(req) {
   return ok({ error: "bad route" }, 400);
 }
 
-let type, card;
+let type, card, cardComponent;
+// provisioning goes through a fresh apply() so a changed /info is picked up (the plugin caches it per session)
+async function provisionFresh(args) {
+  let t;
+  mod.apply({ ...stubCtx, agents: { register: (x) => { t = x; } }, settingsCards: { register: () => {} } });
+  return t.remote.provision(args);
+}
 const mod = await import(pathToFileURL(path.resolve(process.argv[2] || "plugin/dist/agent-host/plugin.js")).href);
-mod.apply({
+const stubCtx = {
   react: { createElement: () => null, useState: (v) => [v, () => {}], useEffect: () => {} },
   host: { request: async (r) => host(r) },
-  agents: { register: (t) => { type = t; } },
-  settingsCards: { register: (c) => { card = c; } },
-});
+};
+mod.apply({ ...stubCtx, agents: { register: (t) => { type = t; } }, settingsCards: { register: (c) => { card = c; } } });
 assert.equal(type.title, "Self-hosted");
 assert.equal(card.title, "Self-hosted agents");
 
@@ -47,12 +54,26 @@ assert.equal(card.title, "Self-hosted agents");
 await assert.rejects(type.remote.provision({ name: "Test Bot", community: RELAY, config: {} }), /Settings → Self-hosted agents/);
 localStorage.setItem("tenlegs.agent-host/token", "t0k");
 
-// Wrong community refused, using /info relay_url.
-await assert.rejects(type.remote.provision({ name: "Test Bot", community: "wss://other.example", config: {} }), /serves wss:\/\/relay.example/);
+// Not a wss:// community address.
+await assert.rejects(type.remote.provision({ name: "Test Bot", community: "https://relay.example", config: {} }), /isn't a wss:\/\/ relay/);
 
-// Happy path; trailing slash differences ignored.
-const r = await type.remote.provision({ name: "Test Bot", community: RELAY, config: { harness: "codex", env_text: "FOO=bar" } });
+// A host that is not allow_any_relay refuses a community it does not accept, with a clear message and no request.
+infoOverride = { allow_any_relay: false, accepted_relays: [RELAY, "wss://second.example"] };
+let nProvision = calls.filter((c) => c.includes("/provision")).length;
+await assert.rejects(provisionFresh({ name: "Test Bot", community: "wss://other.example", config: {} }), /labbox is not set up for wss:\/\/other.example\. It accepts: wss:\/\/relay.example, wss:\/\/second.example/);
+assert.equal(calls.filter((c) => c.includes("/provision")).length, nProvision);
+// ... but an accepted one goes through, normalised (case, trailing slash).
+assert.equal((await provisionFresh({ name: "Second Bot", community: "WSS://Second.example/", config: {} })).pubkey, PK);
+assert.equal(agents[PK].config.relay_url, "wss://second.example");
+delete agents[PK];
+infoOverride = {};
+
+const infoCalls = () => calls.filter((c) => c.endsWith("/info")).length;
+const infoBefore = infoCalls();
+// Happy path: the community Desktop passes is sent as relay_url, normalised.
+const r = await type.remote.provision({ name: "Test Bot", community: RELAY + "/", config: { harness: "codex", env_text: "FOO=bar" } });
 assert.equal(r.pubkey, PK);
+assert.equal(agents[PK].config.relay_url, RELAY);
 assert.equal(agents[PK].config.name, "test-bot");
 assert.deepEqual(agents[PK].config.env_vars, { FOO: "bar" });
 assert.deepEqual(agents[PK].config.folder, { mode: "new" });
@@ -74,8 +95,15 @@ delete agents[PK];
 await assert.rejects(type.remote.provision({ name: "Other", community: RELAY, config: { folder_mode: "existing" } }), /existing folder/);
 
 await type.remote.remove({ pubkey: PK }); // 404 tolerated
-assert.equal(calls.filter((c) => c.endsWith("/info")).length, 1, "/info cached");
-// Older service without /info: no community check, provision still works.
+assert.equal(infoCalls() - infoBefore, 0, "/info cached across calls in one session");
+// A 0.1 host (has /info, no allow_any_relay): it cannot take relay_url, so another community gets a clear message.
+infoOverride = { version: "0.1.0", allow_any_relay: undefined, accepted_relays: undefined, host_name: undefined };
+await assert.rejects(provisionFresh({ name: "Old Bot", community: "wss://other.example", config: {} }), /older version that only serves wss:\/\/relay.example\/\. Upgrade/);
+assert.equal((await provisionFresh({ name: "Old Bot", community: RELAY, config: {} })).pubkey, PK);
+assert.equal(agents[PK].config.relay_url, undefined);
+delete agents[PK];
+infoOverride = {};
+// Older service without /info (castitat-agentd): relay_url is still sent; the host decides.
 legacy = true;
 localStorage.setItem("tenlegs.agent-host/token", "t0k"); // same token: force a fresh /info via a new apply
 let type2;
@@ -86,5 +114,6 @@ mod.apply({
   settingsCards: { register: () => {} },
 });
 assert.equal((await type2.remote.provision({ name: "Legacy Bot", community: "wss://anything.example", config: {} })).pubkey, PK);
+assert.equal(agents[PK].config.relay_url, "wss://anything.example");
 
 console.log("plugin smoke: ok");
