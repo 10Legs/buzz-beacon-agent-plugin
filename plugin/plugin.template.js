@@ -250,7 +250,7 @@ export function apply(ctx) {
       ui?.Button ? h(ui.Button, { onClick, disabled: busy, variant, size: "sm" }, labelText) : h("button", { onClick, disabled: busy }, labelText);
 
     // ---- Connect ----
-    const flow = connectFlow(ctx.host.request, ORIGIN);
+    const flow = connectFlow((opts) => ctx.host.request(opts), ORIGIN);
     const [cn, setCn] = React.useState(null); // null | {phase: waiting|confirm|failed|done, ...}
     const timer = React.useRef(null);
     React.useEffect(() => () => clearTimeout(timer.current), []);
