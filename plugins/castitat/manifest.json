@@ -1,0 +1,11 @@
+{
+  "id": "tenlegs.agent-host",
+  "name": "Castitat agents",
+  "apiVersion": 1,
+  "description": "Adds a hosted agent type whose agents run on a machine you control, through buzz-beacon-agent-plugin.",
+  "host": {
+    "networkOrigins": [
+      "https://castitat.tail234f4a.ts.net:10448"
+    ]
+  }
+}

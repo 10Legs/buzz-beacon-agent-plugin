@@ -258,6 +258,8 @@ In Buzz: **Settings, Plugins, Manage plugins, Add, Browse**, pick `plugin/dist/a
 
 Full steps, including rebuilding after a change, are in [docs/PLUGIN.md](docs/PLUGIN.md).
 
+**Installing straight from GitHub.** Desktop's "Add from Git" needs a built plugin in the repository, and a built plugin is tied to one address, so this repo keeps only templates. The maintainer's own build is in [`plugins/castitat/`](plugins/castitat/) as an example; it points at a private network and will not work for you. Build your own as above (you can keep the result in your own repository and install it from there).
+
 ## Create, edit and delete an agent
 
 1. In Buzz, switch to the **community** the agent should join.
