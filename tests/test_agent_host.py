@@ -456,6 +456,190 @@ class RelayTests(Base):
         self.assertEqual((c.relay_url, c.extra_relays, c.allow_any_relay), ("wss://relay.example", ["wss://a.example"], False))
 
 
+class CompatTests(Base):
+    """Options that let the service take over from an existing, differently laid out agent host."""
+
+    def setUp(self):
+        self._saved = {k: getattr(ah.CFG, k) for k in ("_owners_cfg", "owners_file", "_extra_cfg", "extra_relays_file",
+                                                       "launcher_glob", "profile_publisher", "profile_cwd", "allow_any_relay")}
+        ah.CFG.allow_any_relay = False
+        self.made = []
+
+    def tearDown(self):
+        for pub in self.made:
+            self.api("DELETE", f"/agent/{pub}")
+        for k, v in self._saved.items():
+            setattr(ah.CFG, k, v)
+
+    def make(self, name, **kw):
+        code, out = self.api("POST", "/provision", {"name": name, "harness": "codex", **kw})
+        if code == 200:
+            self.made.append(out["pubkey"])
+        return code, out
+
+    # owners_file
+    def test_owners_file_adds_to_config_owners_and_is_reread(self):
+        f = self.tmp / "owners.txt"
+        other_sk = secrets.token_hex(32)
+        f.write_text("# family\nnot-a-key\n\n")
+        ah.CFG.owners_file = f
+        code, out = self.make("cp-own")
+        pub = out["pubkey"]
+        self.assertEqual(self.api("POST", "/activate", {"pubkey": pub, "auth": self.auth_for(pub, sk=other_sk)})[0], 403)
+        f.write_text(f"{ah.pubkey_of(other_sk).upper()}  # added later, no restart\n")
+        self.assertEqual(self.api("POST", "/activate", {"pubkey": pub, "auth": self.auth_for(pub, sk=other_sk)})[0], 200)
+        self.assertIn(f"BUZZ_ACP_AGENT_OWNER={ah.pubkey_of(other_sk)}", (ah.CFG.agents / "cp-own.env").read_text())
+        # the config owner still works, and a missing file is not an error
+        code, out2 = self.make("cp-own2")
+        f.unlink()
+        self.assertEqual(self.api("POST", "/activate", {"pubkey": out2["pubkey"], "auth": self.auth_for(out2["pubkey"])})[0], 200)
+
+    def test_owners_file_config_key(self):
+        c = ah.Cfg({"base_dir": str(self.tmp / "o"), "owners_file": "~/x/owners", "owners": ["a" * 64]})
+        self.assertEqual(c.owners_file, Path(os.path.expanduser("~/x/owners")))
+        self.assertEqual(c.owners, {"a" * 64})
+
+    def test_token_file_config_key(self):
+        c = ah.Cfg({"base_dir": str(self.tmp / "o"), "token_file": str(self.tmp / "secrets" / "agentd.token")})
+        self.assertEqual(c.token_file, self.tmp / "secrets" / "agentd.token")
+
+    # launcher scan
+    def hive_launcher(self, quoted=False):
+        hive = self.tmp / "projects" / "hive-agent"
+        hive.mkdir(exist_ok=True)
+        (ah.CFG.agents / "hivey-launch").write_text(f"#!/bin/bash\nexport PATH=/bin\ncd {chr(39) + str(hive) + chr(39) if quoted else hive} || exit 1\nexec x\n")
+        self.addCleanup((ah.CFG.agents / "hivey-launch").unlink, True)
+        return hive
+
+    def test_launcher_scan_off_by_default(self):
+        hive = self.hive_launcher()
+        self.assertIsNone(ah.CFG.launcher_glob)
+        code, out = self.api("POST", "/provision", {"name": "cp-f1", "harness": "codex", "folder": {"mode": "existing", "path": str(hive)}})
+        self.assertEqual(code, 200, out)
+        self.made.append(out["pubkey"])
+
+    def test_launcher_scan_protects_folders_of_other_agents(self):
+        for quoted in (False, True):
+            hive = self.hive_launcher(quoted)
+            ah.CFG.launcher_glob = "*-launch"
+            code, out = self.api("POST", "/provision", {"name": "cp-f2", "harness": "codex", "folder": {"mode": "existing", "path": str(hive)}})
+            self.assertEqual(code, 409, (quoted, out))
+            self.assertIn("another agent", out["error"])
+        ah.CFG.launcher_glob = "nomatch-*"
+        self.assertEqual(self.api("POST", "/provision", {"name": "cp-f3", "harness": "codex", "folder": {"mode": "existing", "path": str(hive)}})[0], 200)
+        self.made.append(json.loads((ah.CFG.state / "cp-f3.json").read_text())["pubkey"])
+
+    # state dir / audit log
+    def test_state_and_audit_locations(self):
+        d = ah.Cfg({"base_dir": str(self.tmp / "o")})
+        self.assertEqual((d.state, d.audit_path), (d.agents / ".state", d.base / "audit.log"))
+        c = ah.Cfg({"base_dir": str(self.tmp / "o"), "state_dir": "agents/.agentd", "audit_log": "agentd-audit.log"})
+        self.assertEqual((c.state, c.audit_path), (c.base / "agents" / ".agentd", c.base / "agentd-audit.log"))
+        c = ah.Cfg({"base_dir": str(self.tmp / "o"), "state_dir": str(self.tmp / "st"), "audit_log": str(self.tmp / "a.log")})
+        self.assertEqual((c.state, c.audit_path), (self.tmp / "st", self.tmp / "a.log"))
+
+    def test_service_uses_configured_state_and_audit(self):
+        old = ah.CFG
+        try:
+            ah.CFG = ah.Cfg({**old.raw, "state_dir": "agents/.agentd", "audit_log": "agentd-audit.log"})
+            ah.init_dirs()
+            code, out = self.api("POST", "/provision", {"name": "cp-st", "harness": "codex"})
+            self.assertEqual(code, 200, out)
+            self.assertTrue((ah.CFG.base / "agents" / ".agentd" / "cp-st.json").exists())
+            self.assertIn('"event": "provision"', (ah.CFG.base / "agentd-audit.log").read_text())
+            self.assertEqual(self.api("DELETE", f"/agent/{out['pubkey']}")[0], 200)
+        finally:
+            ah.CFG = old
+
+    # launchers
+    def test_launchers_use_pinned_packages_and_paths(self):
+        old = ah.CFG
+        try:
+            ah.CFG = ah.Cfg({**old.raw, "claude_adapter_package": "@agentclientprotocol/claude-agent-acp@0.94.0",
+                             "codex_adapter_package": "@zed-industries/codex-acp@0.16.0", "opencode_bin": "/opt/oc/bin/opencode",
+                             "opencode_config_file": "/srv/agents/opencode-model.json", "agent_path": "/srv/bin:/usr/bin:/bin"})
+            work = Path("/srv/work dir")
+            claude = ah.launcher_text("a", "claude", work, "opus")
+            self.assertIn("export PATH='/srv/bin:/usr/bin:/bin'\ncd '/srv/work dir' || exit 1\n", claude)
+            self.assertIn("export ANTHROPIC_MODEL='opus'\n", claude)
+            self.assertIn("exec 'npx' -y '@agentclientprotocol/claude-agent-acp@0.94.0' \"$@\"\n", claude)
+            codex = ah.launcher_text("a", "codex", work, "gpt-x")
+            self.assertIn("exec 'npx' -y '@zed-industries/codex-acp@0.16.0' -c 'model=\"gpt-x\"' \"$@\"\n", codex)
+            oc = ah.launcher_text("a", "opencode", work, None)
+            self.assertIn("export OPENCODE_CONFIG='/srv/agents/opencode-model.json'\nexec '/opt/oc/bin/opencode' \"$@\"\n", oc)
+            env = ah.render_env("a", {"owner": None}, "k" * 64, {"harness": "claude"})
+            self.assertIn("\nPATH=/srv/bin:/usr/bin:/bin\n", env)
+        finally:
+            ah.CFG = old
+
+    # relay list file
+    def test_extra_relays_file(self):
+        f = self.tmp / "relays.txt"
+        f.write_text("# known communities\nwss://Listed.Example/  # note\nnot a url\n\n")
+        ah.CFG.extra_relays_file = f
+        self.assertEqual(ah.CFG.extra_relays, ["wss://listed.example"])
+        ah.CFG._extra_cfg = ["wss://cfg.example"]
+        self.assertEqual(ah.CFG.extra_relays, ["wss://cfg.example", "wss://listed.example"])
+        code, out = self.api("GET", "/info")
+        self.assertEqual(out["accepted_relays"], ["wss://relay.test", "wss://cfg.example", "wss://listed.example"])
+        code, out = self.make("cp-rl", relay_url="wss://unlisted.example")
+        self.assertEqual(code, 403)
+        f.write_text("wss://relay.test\n")  # the default relay in the list is ignored, not duplicated
+        self.assertEqual(ah.CFG.extra_relays, ["wss://cfg.example"])
+        f.unlink()
+        self.assertEqual(ah.CFG.extra_relays, ["wss://cfg.example"])
+
+    def test_extra_relays_file_entries_are_audited_not_new(self):
+        old = (ah.resolve_host, ah.fetch_nip11_name)
+        ah.resolve_host = lambda h: ["203.0.113.9"]
+        try:
+            f = self.tmp / "relays2.txt"
+            f.write_text("wss://filed.example\n")
+            ah.CFG.extra_relays_file = f
+            self.assertEqual(self.make("cp-rl2", relay_url="wss://filed.example")[0], 200)
+            rows = [json.loads(x) for x in ah.CFG.audit_path.read_text().splitlines()]
+            self.assertNotIn("wss://filed.example", [r.get("relay") for r in rows if r["event"] == "new_relay"])
+        finally:
+            ah.resolve_host, ah.fetch_nip11_name = old
+
+    def test_deny_file_path_is_configurable(self):
+        c = ah.Cfg({"base_dir": str(self.tmp / "o"), "relay_deny_file": "~/secrets/agentd.relays.deny"})
+        self.assertEqual(c.deny_file, Path(os.path.expanduser("~/secrets/agentd.relays.deny")))
+
+    # profile publisher cwd
+    def test_profile_publisher_runs_in_configured_cwd(self):
+        script = self.tmp / "pub.sh"
+        script.write_text('#!/bin/sh\npwd > "$0.cwd"\n')
+        script.chmod(0o755)
+        wd = self.tmp / "pubdir"
+        wd.mkdir(exist_ok=True)
+        ah.CFG.profile_publisher, ah.CFG.profile_cwd = [str(script)], str(wd)
+        code, out = self.make("cp-pub")
+        pub = out["pubkey"]
+        self.assertEqual(self.api("POST", "/activate", {"pubkey": pub, "auth": self.auth_for(pub)})[0], 200)
+        self.assertEqual(Path(str(script) + ".cwd").read_text().strip(), str(wd.resolve()))
+
+    def test_castitat_example_config_loads(self):
+        raw = json.loads((Path(__file__).resolve().parent.parent / "deploy" / "castitat.config.example.json").read_text())
+        c = ah.Cfg(raw)
+        self.assertEqual((c.listen_port, c.allow_any_relay, c.launcher_glob), (8795, True, "*-launch"))
+        self.assertEqual(c.state.name, ".agentd")
+        self.assertEqual(c.audit_path.name, "agentd-audit.log")
+        self.assertEqual(c.token_file.name, "agentd.token")
+        self.assertNotRegex(json.dumps(raw), r"[0-9a-f]{64}")
+
+    def test_no_systemd_mode_never_calls_systemctl(self):
+        self.assertFalse(ah.CFG.use_systemd)
+        calls = []
+        old = ah.run
+        ah.run = lambda *a, **k: calls.append(a)
+        try:
+            self.assertEqual(ah.systemctl("enable", "--now", "x"), 0)
+        finally:
+            ah.run = old
+        self.assertEqual(calls, [])
+
+
 @unittest.skipUnless(shutil.which("systemd-run") and os.environ.get("XDG_RUNTIME_DIR"), "needs a systemd user session")
 class SystemdQuotingTests(unittest.TestCase):
     def test_env_file_roundtrip_through_real_systemd(self):

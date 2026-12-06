@@ -71,10 +71,22 @@ DEFAULT_CONFIG = {
     # false: only relay_url and extra_relays may be used. true: any valid public wss:// relay, except the deny list.
     "allow_any_relay": False,
     "extra_relays": [],
+    # Optional file, one wss:// URL per line ('#' comments), added to extra_relays. Re-read on every request.
+    "extra_relays_file": None,
     # One wss:// URL per line, '#' comments. Default: <base_dir>/relays.deny
     "relay_deny_file": None,
     # 64-char hex public keys allowed to create agents. Your own key, from the Buzz app.
     "owners": [],
+    # Optional file, one 64-char hex public key per line ('#' comments), added to owners. Re-read on every request,
+    # so adding a line takes effect without a restart.
+    "owners_file": None,
+    # Where the per-agent state files and the audit log live. Relative paths are inside base_dir.
+    # Defaults: <base_dir>/agents/.state and <base_dir>/audit.log
+    "state_dir": None,
+    "audit_log": None,
+    # Folder guard for agents this service did not create: also treat the directory named by `cd <dir>` in every
+    # launcher matching this glob (relative to <base_dir>/agents) as taken, e.g. "*-launch". Default: off.
+    "launcher_scan_glob": None,
     # Existing folders an agent may be pointed at must resolve inside one of these.
     "folder_roots": ["~/projects"],
     # "Create a new folder" makes <new_folder_root>/<agent name>.
@@ -95,6 +107,8 @@ DEFAULT_CONFIG = {
     "codex_adapter_package": "@zed-industries/codex-acp",
     # Optional: publishes the agent's profile (kind:0) after activation. A command list; see docs/INSTALL.md.
     "profile_publisher": None,
+    # Working directory for the profile publisher (where its node_modules live). Default: this service's own.
+    "profile_publisher_cwd": None,
     "agent_idle_timeout_secs": 300,
 }
 
@@ -116,15 +130,18 @@ class Cfg:
         self.agents = self.base / "agents"
         self.secrets = self.base / "secrets"
         self.prompts = self.agents / "prompts"
-        self.state = self.agents / ".state"
-        self.audit_path = self.base / "audit.log"
+        self.state = self.base_path(c.get("state_dir")) if c.get("state_dir") else self.agents / ".state"
+        self.audit_path = self.base_path(c.get("audit_log")) if c.get("audit_log") else self.base / "audit.log"
+        self.launcher_glob = c.get("launcher_scan_glob")
         self.token_file = Path(os.path.expanduser(c.get("token_file") or str(self.base / "token")))
         self.relay_url = norm_relay_cfg(c["relay_url"], "relay_url")
         self.host_name = (c.get("host_name") or socket.gethostname().split(".")[0]).strip()
         self.allow_any_relay = bool(c["allow_any_relay"])
-        self.extra_relays = sorted({norm_relay_cfg(r, "extra_relays") for r in c["extra_relays"]} - {self.relay_url})
+        self._extra_cfg = sorted({norm_relay_cfg(r, "extra_relays") for r in c["extra_relays"]} - {self.relay_url})
+        self.extra_relays_file = Path(os.path.expanduser(c["extra_relays_file"])) if c.get("extra_relays_file") else None
         self.deny_file = Path(os.path.expanduser(c.get("relay_deny_file") or str(self.base / "relays.deny")))
-        self.owners = {o.lower() for o in c["owners"]}
+        self._owners_cfg = {o.lower() for o in c["owners"]}
+        self.owners_file = Path(os.path.expanduser(c["owners_file"])) if c.get("owners_file") else None
         self.roots = [Path(os.path.expanduser(p)).resolve() for p in c["folder_roots"]]
         self.new_folder_root = Path(os.path.expanduser(c["new_folder_root"])).resolve()
         self.use_systemd = bool(c["use_systemd"])
@@ -139,10 +156,50 @@ class Cfg:
         self.claude_pkg = c["claude_adapter_package"]
         self.codex_pkg = c["codex_adapter_package"]
         self.profile_publisher = c["profile_publisher"]
+        self.profile_cwd = os.path.expanduser(c["profile_publisher_cwd"]) if c.get("profile_publisher_cwd") else None
         self.idle_timeout = int(c["agent_idle_timeout_secs"])
-        for o in self.owners:
+        for o in self._owners_cfg:
             if not HEX64.match(o):
                 raise SystemExit(f"config: owner {o!r} is not a 64-character hex public key")
+
+    def base_path(self, p):
+        p = Path(os.path.expanduser(p))
+        return p if p.is_absolute() else self.base / p
+
+    @staticmethod
+    def _file_lines(f):
+        if not f or not f.exists():
+            return []
+        out = []
+        for line in f.read_text().splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line:
+                out.append(line)
+        return out
+
+    @property
+    def owners(self):
+        """Owners from config plus owners_file (read each time). Malformed lines in the file are ignored."""
+        return self._owners_cfg | {x.lower() for x in self._file_lines(self.owners_file) if HEX64.match(x.lower())}
+
+    @owners.setter
+    def owners(self, v):
+        self._owners_cfg = set(v)
+
+    @property
+    def extra_relays(self):
+        """extra_relays from config plus extra_relays_file (read each time); invalid lines are skipped and logged."""
+        out = set(self._extra_cfg)
+        for line in self._file_lines(self.extra_relays_file):
+            try:
+                out.add(norm_relay(line))
+            except ApiError:
+                audit("bad_relay_line", line=line[:80])
+        return sorted(out - {self.relay_url})
+
+    @extra_relays.setter
+    def extra_relays(self, v):
+        self._extra_cfg = list(v)
 
     def unit(self, name):
         return self.unit_template.format(name=name)
@@ -407,6 +464,13 @@ def existing_workdirs():
         for f in d.glob("*.conf"):
             for m in re.finditer(r"^WorkingDirectory=(.+)$", f.read_text(), re.M):
                 out.add(str(Path(m.group(1)).resolve()))
+    if CFG.launcher_glob:  # agents started outside this service: `cd <dir>` in their launch scripts
+        for f in CFG.agents.glob(CFG.launcher_glob):
+            try:
+                for m in re.finditer(r"^cd (\S+)", f.read_text(), re.M):
+                    out.add(str(Path(m.group(1).strip("'\"")).resolve()))
+            except OSError:
+                pass
     for f in CFG.state.glob("*.json"):
         try:
             out.add(json.loads(f.read_text())["workdir"])
@@ -665,7 +729,7 @@ def publish_profile(st):
         cmd += ["--picture", cfg["avatar_url"]]
     env = {**os.environ, "BUZZ_AGENT_SEC": (CFG.secrets / f"{name}.key").read_text().strip()}
     try:
-        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60, cwd=CFG.profile_cwd)
         audit("profile", name=name, rc=r.returncode)
     except Exception as e:
         audit("profile", name=name, rc=-1, error=type(e).__name__)
@@ -830,8 +894,8 @@ def main(argv=None):
     init_dirs()
     if args.init:
         return
-    if not CFG.owners:
-        sys.exit("config: 'owners' is empty. Add your 64-character hex public key; nobody could activate an agent.")
+    if not CFG.owners and not CFG.owners_file:
+        sys.exit("config: 'owners' is empty (and no owners_file). Add your 64-character hex public key; nobody could activate an agent.")
     print(f"buzz-beacon-agent-plugin on {CFG.listen_host}:{CFG.listen_port} (data: {CFG.base})", flush=True)
     ThreadingHTTPServer((CFG.listen_host, CFG.listen_port), Handler).serve_forever()
 

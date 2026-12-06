@@ -25,6 +25,7 @@ It has two parts:
 - [Build and install the plugin in Desktop](#build-and-install-the-plugin-in-desktop)
 - [Create, edit and delete an agent](#create-edit-and-delete-an-agent)
 - [Walkthrough: run on host A, register on community B](#walkthrough-run-on-host-a-register-on-community-b)
+- [Replacing castitat-agentd / castitat setup](#replacing-castitat-agentd--castitat-setup)
 - [Security model](#security-model)
 - [Troubleshooting](#troubleshooting)
 - [Upgrading](#upgrading)
@@ -193,12 +194,18 @@ Then [put HTTPS in front of it](#exposing-the-service-over-https) and [build and
 | --- | --- | --- |
 | `listen_host`, `listen_port` | `127.0.0.1`, `8795` | Where the service listens. Keep it on localhost and put HTTPS in front. |
 | `base_dir` | `~/buzz-beacon-agent-plugin` | Everything the service owns: `agents/` (env files, launchers, prompts, state), `secrets/` (agent keys), `audit.log`, `token`, `relays.deny`. |
-| `token_file` | `<base_dir>/token` | Where the bearer token is read from. |
+| `token_file` | `<base_dir>/token` | Where the bearer token is read from (and created by `--init`). |
 | `host_name` | this machine's host name | Where the agents **run**, as people should see it, for example `castitat`. Returned by `/info` and shown in the plugin's Settings card and create form. Display only. |
 | `relay_url` | none (required) | The **default** community: a `wss://host[:port]` address. Agents created without a `relay_url` of their own connect here. |
 | `allow_any_relay` | `false` | `false`: only `relay_url` and `extra_relays` can be used. `true`: any valid public `wss://` relay that passes the safety checks and is not on the deny list. |
 | `extra_relays` | `[]` | More `wss://` relays to accept when `allow_any_relay` is `false`. They still go through the safety checks. |
 | `relay_deny_file` | `<base_dir>/relays.deny` | Optional text file, one `wss://` URL per line (`#` starts a comment). Relays listed here are always refused, even the default. Read on every request, so edits apply at once. |
+| `owners_file` | none | Optional text file of owner public keys, one 64-character hex key per line (`#` comments). Added to `owners`, and **re-read on every request**, so adding a line works without a restart. Bad lines are ignored. |
+| `extra_relays_file` | none | Optional text file of `wss://` URLs, one per line, added to `extra_relays`. Re-read on every request. The default relay in it is ignored. |
+| `state_dir` | `<base_dir>/agents/.state` | Where per-agent state files live. A relative path is inside `base_dir`. |
+| `audit_log` | `<base_dir>/audit.log` | The audit log file. A relative path is inside `base_dir`. |
+| `launcher_scan_glob` | none (off) | A glob relative to `<base_dir>/agents`, for example `*-launch`. Every matching launch script's `cd <dir>` line marks that folder as another agent's, so agents started by other means can never be handed out. Off by default. |
+| `profile_publisher_cwd` | the service's own directory | Working directory for `profile_publisher` (where its `node_modules` are). |
 | `owners` | none (required) | 64-character hex public keys allowed to create agents. **Only these people can activate an agent.** |
 | `folder_roots` | `["~/projects"]` | "Pick an existing folder" must resolve inside one of these. Symlinks and `..` are resolved first. |
 | `new_folder_root` | `~/projects` | "Create a new folder" makes `<new_folder_root>/<agent name>`. |
@@ -288,6 +295,35 @@ Example: a server called `castitat` runs the service. Its own community is `wss:
 If you create the agent in a community the host does not accept, the plugin says so before sending anything: *castitat is not set up for wss://… It accepts: …*
 
 The relay itself still decides whether the agent is admitted: the owner attestation Desktop publishes only works if you are a member of that community.
+
+## Replacing castitat-agentd / castitat setup
+
+`deploy/castitat.config.example.json` is a config that makes `agent_host.py` a drop-in for the single-file `castitat-agentd` daemon it grew from: same port (8795), same files, same unit names, same agents. Copy it, replace `YOU` and the relay address, and compare with the old daemon's behaviour first.
+
+| castitat-agentd | agent_host.py config |
+| --- | --- |
+| `AGENTD_HOME` (`~/buzz`) | `base_dir: "~/buzz"` (`agents/`, `secrets/`, `agents/prompts` are the same) |
+| `AGENTD_PORT` | `listen_port` |
+| `secrets/agentd.token` | `token_file` |
+| `secrets/agentd.owners` | `owners_file` (re-read per request, like the daemon) |
+| `secrets/agentd.relays` | `extra_relays_file`; the daemon accepts any relay, so also `allow_any_relay: true` |
+| `secrets/agentd.relays.deny` | `relay_deny_file` |
+| `agents/.agentd`, `agentd-audit.log` | `state_dir`, `audit_log` |
+| `AGENTD_ROOTS` | `folder_roots` (first entry is where the daemon creates new folders: `new_folder_root`) |
+| it also refuses folders named in `agents/*-launch` | `launcher_scan_glob: "*-launch"` |
+| hard-coded PATH, adapter versions, opencode paths | `agent_path`, `claude_adapter_package` / `codex_adapter_package` (pin with `@version`), `opencode_bin`, `opencode_config_file` |
+| `publish-profile.mjs` run from `bin/` | `profile_publisher` and `profile_publisher_cwd` |
+| `AGENTD_NO_SYSTEMD=1` | `use_systemd: false` |
+
+Agent state files written by the daemon are read as they are: the relay is in `config.relay_url`, secrets in `secret_env`, and agents without a stored relay use `relay_url`.
+
+Cut-over, without losing an agent:
+
+1. Build a config from the example and start `agent_host.py` on a spare port with the same `base_dir`; check `/info` and `GET /agent/<pubkey>` for an existing agent.
+2. Stop the old daemon, set the new service's `listen_port` to 8795 (or point `tailscale serve` at the new port) and start it. The plugin needs no change: rebuild it only if you want the new host-name display.
+3. To go back, stop the new service and start the old daemon; the files are the same.
+
+Differences that remain: the daemon derives public keys with `bin/pubkey_hex` and the service does it in Python; the daemon's launchers and the service's are generated from the same fields but the service quotes the binaries (`exec 'npx' ...`); the service adds `GET /info` and per-relay validation messages; the daemon's `PATH` is a fixed string where the service uses `agent_path`.
 
 ## Security model
 
