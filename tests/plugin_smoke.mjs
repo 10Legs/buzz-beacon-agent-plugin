@@ -136,6 +136,34 @@ assert.equal(agents[PK].config.relay_url, "wss://anything.example");
   assert.ok(seen.every((r) => !("Authorization" in r.headers)), "Connect sends no token");
   await assert.rejects(mod.connectFlow(async () => { throw new Error("offline"); }, "https://h.example").start(), /Can't reach the agent host at https:\/\/h.example \(offline\)/);
 }
+// Connect survives closing Settings: the open request is kept (without any token) and picked up again until it expires.
+{
+  const mem = new Map();
+  const storage = { getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)), removeItem: (k) => mem.delete(k) };
+  const st = { id: "i".repeat(22), code: "ABC-234", word: "maple", expires_in: 600, bot: { name: "Enroller" } };
+  assert.equal(mod.loadPendingConnect(storage, 1000), null, "nothing saved yet");
+  mod.savePendingConnect(storage, st, 5000);
+  assert.ok(![...mem.values()].some((v) => /token/i.test(v)), "no token is stored");
+  const back = mod.loadPendingConnect(storage, 1000);
+  assert.equal(back.st.code, "ABC-234");
+  assert.equal(back.deadline, 5000);
+  assert.equal(mod.loadPendingConnect(storage, 5000), null, "expired request is dropped");
+  assert.equal(mem.size, 0, "expired request is cleared from storage");
+  mod.savePendingConnect(storage, st, 5000);
+  mod.clearPendingConnect(storage);
+  assert.equal(mod.loadPendingConnect(storage, 1000), null);
+  mod.savePendingConnect(storage, st, 5000);
+  const key = [...mem.keys()][0];
+  for (const bad of ["not json", "{}", JSON.stringify({ st: { id: 3 }, deadline: 9e12 }), JSON.stringify({ st, deadline: "soon" })]) {
+    mem.set(key, bad);
+    assert.equal(mod.loadPendingConnect(storage, 1000), null, `rejects ${bad}`);
+    assert.equal(mem.size, 0, "bad record is cleared");
+  }
+  // A storage that throws must not break Connect.
+  const broken = { getItem() { throw new Error("blocked"); }, setItem() { throw new Error("blocked"); }, removeItem() { throw new Error("blocked"); } };
+  mod.savePendingConnect(broken, st, 5000);
+  assert.equal(mod.loadPendingConnect(broken, 1000), null);
+}
 console.log("plugin smoke: ok");
 
 // The real host.request needs `this`: handing it over unbound (connectFlow(ctx.host.request, ...)) breaks Connect.

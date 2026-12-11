@@ -9,6 +9,7 @@ const LABEL = "__LABEL__";
 const PLUGIN_ID = "__PLUGIN_ID__";
 const TOKEN_KEY = PLUGIN_ID + "/token";
 const PENDING_KEY = PLUGIN_ID + "/pending"; // slug -> pubkey, so a retried provision reuses the agent
+const CONNECT_KEY = PLUGIN_ID + "/connect"; // the open Connect request, so closing Settings to send the DM does not lose it
 const SETTINGS_PATH = `Settings → ${LABEL} agents`;
 const HARNESS_NAMES = { claude: "Claude Code", codex: "Codex", opencode: "OpenCode" };
 const EFFORTS = ["", "low", "medium", "high", "xhigh", "max"];
@@ -51,6 +52,21 @@ const RELAY_OK = /^wss:\/\/[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$/;
 // Connect: get a personal token without anyone copying a secret. The host gives a one-time code, the person sends it in a
 // direct message to the host's bot inside Buzz (Buzz signs that message, which proves who they are), and polling
 // receives the token once. No token is needed for these two calls. Exported on its own so tests can drive it.
+// Connect has to survive closing the Settings window: the person must leave it to send the code in a DM.
+// Only the request (id, code, word, bot) and its deadline are kept; the token is never stored until accepted.
+export function savePendingConnect(storage, st, deadline) {
+  try { storage.setItem(CONNECT_KEY, JSON.stringify({ st, deadline })); } catch { /* storage full or blocked: Connect still works while the window stays open */ }
+}
+export function clearPendingConnect(storage) {
+  try { storage.removeItem(CONNECT_KEY); } catch { /* nothing to clear */ }
+}
+export function loadPendingConnect(storage, now = Date.now()) {
+  let p = null;
+  try { p = JSON.parse(storage.getItem(CONNECT_KEY) || "null"); } catch { p = null; }
+  if (!p || !p.st || typeof p.st.id !== "string" || typeof p.deadline !== "number" || p.deadline <= now) { clearPendingConnect(storage); return null; }
+  return p;
+}
+
 export function connectFlow(request, origin) {
   async function go(method, path) {
     let res;
@@ -254,29 +270,39 @@ export function apply(ctx) {
     const [cn, setCn] = React.useState(null); // null | {phase: waiting|confirm|failed|done, ...}
     const timer = React.useRef(null);
     React.useEffect(() => () => clearTimeout(timer.current), []);
-    const stop = () => { clearTimeout(timer.current); setCn(null); };
+    const fail = (text) => { clearTimeout(timer.current); clearPendingConnect(localStorage); setCn({ phase: "failed", text }); };
+    const stop = () => { clearTimeout(timer.current); clearPendingConnect(localStorage); setCn(null); };
+    const watch = (st, deadline) => {
+      setCn({ phase: "waiting", st, status: "waiting" });
+      const tick = async () => {
+        if (Date.now() > deadline) return fail("That code expired. Press Connect to get a new one.");
+        try {
+          const p = await flow.poll(st.id);
+          if (p.status === "connected" && p.token) { clearPendingConnect(localStorage); return setCn({ phase: "confirm", st, token: p.token }); }
+          if (p.status === "connected") return fail("That code was already used. Press Connect to start again.");
+          if (p.status === "denied") return fail("The admin of this host did not allow it. Ask them if that is a mistake.");
+          if (p.status === "expired") return fail("That code expired. Press Connect to get a new one.");
+          setCn({ phase: "waiting", st, status: p.status, left: p.expires_in });
+        } catch (e) {
+          if (e.status === 404) return fail("The host forgot that code (it may have restarted). Press Connect to start again.");
+          // a hiccup (network, relay): keep trying until the code expires
+        }
+        timer.current = setTimeout(tick, 3000);
+      };
+      timer.current = setTimeout(tick, 500);
+    };
+    // Reopening Settings picks the open request back up (the person had to leave to send the DM).
+    React.useEffect(() => {
+      const p = loadPendingConnect(localStorage);
+      if (p) watch(p.st, p.deadline);
+    }, []);
     const begin = async () => {
       clearTimeout(timer.current);
       try {
         const st = await flow.start();
         const deadline = Date.now() + (st.expires_in + 30) * 1000;
-        setCn({ phase: "waiting", st, status: "waiting" });
-        const tick = async () => {
-          if (Date.now() > deadline) return setCn({ phase: "failed", text: "That code expired. Press Connect to get a new one." });
-          try {
-            const p = await flow.poll(st.id);
-            if (p.status === "connected" && p.token) return setCn({ phase: "confirm", st, token: p.token });
-            if (p.status === "connected") return setCn({ phase: "failed", text: "That code was already used. Press Connect to start again." });
-            if (p.status === "denied") return setCn({ phase: "failed", text: "The admin of this host did not allow it. Ask them if that is a mistake." });
-            if (p.status === "expired") return setCn({ phase: "failed", text: "That code expired. Press Connect to get a new one." });
-            setCn({ phase: "waiting", st, status: p.status, left: p.expires_in });
-          } catch (e) {
-            if (e.status === 404) return setCn({ phase: "failed", text: "The host forgot that code (it may have restarted). Press Connect to start again." });
-            // a hiccup (network, relay): keep trying until the code expires
-          }
-          timer.current = setTimeout(tick, 3000);
-        };
-        timer.current = setTimeout(tick, 2000);
+        savePendingConnect(localStorage, st, deadline);
+        watch(st, deadline);
       } catch (e) {
         setCn({ phase: "failed", text: e.status === 404 ? "This host doesn't offer Connect. Paste the token you were given instead (below)." : e.message });
       }
@@ -295,8 +321,8 @@ export function apply(ctx) {
           h("p", null, "2. Put this code in the message:"),
           h("p", { style: { fontFamily: "var(--font-mono, monospace)", fontSize: "1.6em", letterSpacing: "0.1em", userSelect: "all" } }, st.code),
           muted(cn.status === "pending_approval"
-            ? "Waiting for the admin of this host to approve you. Keep this open."
-            : `Waiting for your message. The code works for ${Math.max(1, Math.round((cn.left ?? st.expires_in) / 60))} more minutes.`),
+            ? "Waiting for the admin of this host to approve you. You can close Settings; come back and it picks up where it left off."
+            : `Waiting for your message. You can close Settings to send it; reopen Settings afterwards and this carries on. The code works for ${Math.max(1, Math.round((cn.left ?? st.expires_in) / 60))} more minutes.`),
           h("div", null, btn("Cancel", stop, "ghost")));
       }
       if (cn?.phase === "confirm") {
