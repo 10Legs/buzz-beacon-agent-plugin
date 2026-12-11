@@ -6,7 +6,7 @@ Without this, everyone who uses the host shares one token that has to be copied 
 
 1. Install the plugin from `<public_origin>/plugin/`.
 2. In Buzz Desktop open Settings, find the plugin's card, press **Connect**.
-3. It shows a short code (for example `7KQ-4XM`) and the bot's name. In Buzz, send that bot a direct message containing the code.
+3. It shows a short code (for example `7KQ-4XM`) and the bot's name. In Buzz, send that bot a direct message containing the code. You can close Settings to do this; the plugin remembers the open code on this device, and reopening Settings carries on waiting (until the code expires, 10 minutes).
 4. The bot replies with a **confirmation word**. The plugin shows the same word. If it matches, press "Yes, it matches: save". Done.
 
 The person must be on the guest list (below). If they are not, the bot tells them it has asked the admin, and DMs the admin `approve CODE` / `deny CODE` instructions; the plugin keeps waiting and finishes when the admin replies.
